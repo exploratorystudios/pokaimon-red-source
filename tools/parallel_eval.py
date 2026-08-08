@@ -1,0 +1,191 @@
+"""Run battle evaluations across every core.
+
+Threads do not help: this is CPU-bound pure Python, so the GIL serialises it.
+Processes do, because each gets its own interpreter and battles are completely
+independent.
+
+Brains are described by a spec rather than passed as objects, so nothing has to
+survive pickling - workers build their own. That also keeps each worker's RNG
+independent instead of accidentally shared.
+
+    from parallel_eval import evaluate
+    evaluate(('mcts', dict(iterations=1000)), ('status', {}), seeds=range(40))
+"""
+import os
+import sys
+from multiprocessing import Pool, cpu_count
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+_WORKER = {}
+
+
+def _build(spec):
+    """Construct a brain from (kind, kwargs). Imports happen inside the worker."""
+    import gen1_battle as BT
+    import gen1_mcts as MC
+    import ai_full_eval as FE
+    kind, kw = spec
+    if kind == 'damage':
+        return FE.DamageBrain()
+    if kind == 'status':
+        return FE.StatusBrain()
+    if kind == 'stage':
+        return FE.StageBrain()
+    if kind == 'switch':
+        return FE.SwitchBrain()
+    if kind == 'mcts':
+        return MC.MCTSBrain(rollout_brain=FE.StatusBrain(), **kw)
+    if kind == 'nnfixed':
+        # the model as the Game Boy computes it, integer for integer
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_fixed import NNBrainFixed
+        return NNBrainFixed(kw['model'])
+    if kind == 'nnlean':
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_lean import NNBrainLean
+        return NNBrainLean(kw['model'])
+    if kind == 'stagev1':
+        # A rom60_v1 model, fed the encoding it was trained on. v2 stores
+        # (stage+6)/12 and v1 stored stage/6, so old = 2*new - 1. Without this
+        # the old model would be scored on inputs it never saw, which measures a
+        # train/serve mismatch rather than the encoding.
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_fixed import NNBrainFixed
+
+        class StageV1(NNBrainFixed):
+            label = 'NN fixed-point, v1 stage encoding'
+
+            def scores(self, x):
+                x = list(x)
+                for i in range(52, 60):
+                    x[i] = 2.0 * x[i] - 1.0
+                return NNBrainFixed.scores(self, x)
+
+        return StageV1(kw['model'])
+    if kind == 'binsleep':
+        # a model trained on the rom52_v1 binary sleep indicator, fed inputs
+        # thresholded to match. Only nn_sleep_ablation.py should need this: it
+        # exists so the feature can be compared without a train/serve mismatch
+        # standing in for the result.
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_fixed import NNBrainFixed
+        import nn_sleep_ablation as AB
+
+        class BinarySleep(NNBrainFixed):
+            label = 'NN fixed-point, binary sleep'
+
+            def scores(self, x):
+                x = list(x)
+                for col in AB.SLEEP_COLS:
+                    x[col] = 1.0 if x[col] > 0 else 0.0
+                return NNBrainFixed.scores(self, x)
+
+        return BinarySleep(kw['model'])
+    if kind == 'nn60':
+        # 60-feature snapshot model, evaluated with the matching extractor
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain60 import NNBrain60
+        return NNBrain60(kw['model'])
+    if kind == 'nng':
+        # NN with the option to refuse provably-useless moves at inference
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_guard import NNBrainGuard
+        return NNBrainGuard(kw['model'], guard=kw.get('guard', False))
+    if kind == 'nn':
+        sys.path.insert(0, kw.get('path_dir', '.'))
+        from nnbrain import NNBrain
+        return NNBrain(kw['model'])
+    raise ValueError(f'unknown brain {kind}')
+
+
+def _init(espec, pspec, eteam, pteam):
+    import gen1_battle as BT
+    import ai_full_eval as FE
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    BT.load(os.path.join(ROOT, 'pokered.gbc'))
+    _WORKER['e'] = _build(espec)
+    _WORKER['p'] = _build(pspec)
+    _WORKER['eteam'] = eteam or FE.ENEMY_TEAM
+    _WORKER['pteam'] = pteam or FE.PLAYER_TEAM
+
+
+def _run(seed):
+    import gen1_battle as BT
+    use = {}
+    r = BT.run_battle(_WORKER['e'], _WORKER['p'], _WORKER['eteam'],
+                      _WORKER['pteam'], seed, usage=use)
+    return r['enemy_won'], r['turns'], r['p_left'], use
+
+
+def evaluate_multi(espec, pspec, seeds, team_pairs, procs=None):
+    """Average over several team matchups.
+
+    A single fixed matchup is not representative: the same model measured 12% on
+    one team pair and 25/38/45% on three others drawn from the training pool.
+    Selecting models on one matchup can therefore be wrong by 20+ points, so
+    every reported score averages across a sample of matchups.
+    """
+    tot_w = tot_t = tot_p = 0.0
+    usage = {}
+    per_pair = []
+    for eteam, pteam in team_pairs:
+        wr, tn, pl, use = evaluate(espec, pspec, seeds, eteam, pteam, procs)
+        per_pair.append(wr)
+        tot_w += wr; tot_t += tn; tot_p += pl
+        for k, v in use.items():
+            usage[k] = usage.get(k, 0) + v
+    n = len(team_pairs)
+    return tot_w / n, tot_t / n, tot_p / n, usage, per_pair
+
+
+def sample_team_pairs(n=4, seed=1234):
+    """Fixed set of matchups drawn from the training pool, plus the classic one."""
+    import random
+    import ai_full_eval as FE
+    from nn_dataset_mcts import POOL
+    rng = random.Random(seed)
+    pairs = [(FE.ENEMY_TEAM, FE.PLAYER_TEAM)]
+    while len(pairs) < n:
+        pairs.append((rng.sample(POOL, 3), rng.sample(POOL, 3)))
+    return pairs
+
+
+def evaluate(espec, pspec, seeds, eteam=None, pteam=None, procs=None):
+    """Returns (win_rate, mean_turns, mean_player_left, move_usage)."""
+    seeds = list(seeds)
+    procs = procs or min(cpu_count(), len(seeds))
+    with Pool(procs, initializer=_init,
+              initargs=(espec, pspec, eteam, pteam)) as pool:
+        out = pool.map(_run, seeds)
+    wins = sum(o[0] for o in out)
+    turns = sum(o[1] for o in out) / len(out)
+    pleft = sum(o[2] for o in out) / len(out)
+    usage = {}
+    for o in out:
+        for k, v in o[3].items():
+            usage[k] = usage.get(k, 0) + v
+    return 100.0 * wins / len(out), turns, pleft, usage
+
+
+def main():
+    import time
+    seeds = list(range(7000, 7040))
+    specs = [('status heuristic', ('status', {})),
+             ('MCTS-1000', ('mcts', dict(iterations=1000, allow_switch=True, seed=5)))]
+    for plabel, pspec in (('damage player', ('damage', {})),
+                          ('status player', ('status', {}))):
+        print(f'\n=== vs {plabel} ===')
+        print(f'{"enemy brain":<20}{"win%":>7}{"turns":>7}{"wall":>8}  top moves')
+        for lbl, espec in specs:
+            t0 = time.time()
+            wr, tn, pl, use = evaluate(espec, pspec, seeds)
+            tot = sum(use.values()) or 1
+            top = '  '.join(f'{k}:{100*v/tot:.0f}%'
+                            for k, v in sorted(use.items(), key=lambda kv: -kv[1])[:3])
+            print(f'{lbl:<20}{wr:>6.0f}%{tn:>7.1f}{time.time()-t0:>7.0f}s  {top}',
+                  flush=True)
+
+
+if __name__ == '__main__':
+    main()

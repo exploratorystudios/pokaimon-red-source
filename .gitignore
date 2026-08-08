@@ -1,0 +1,58 @@
+# compiled objects
+*.o
+
+# compiled graphics
+*.1bpp
+*.2bpp
+*.pic
+
+# compiled roms
+*.gbc
+*.gb
+*.patch
+
+# rgbds extras
+*.map
+*.sym
+
+# tool binaries
+*.exe
+tools/gfx
+tools/make_patch
+tools/pkmncompress
+tools/scan_includes
+
+# precompiled python
+*.pyc
+*$py.class
+__pycache__/
+.venv/
+
+# generated AI data and experiments
+*.npz
+!models/nn60_c70.npz
+out/
+out_*/
+*.jsonl
+*.log
+*.tar.gz
+
+# distributed patch formats
+*.ips
+*.bps
+*.ups
+
+# editor files
+*.swp
+*~
+
+# integration backups
+*.prev
+
+# save game files
+*.sgm
+*.sav
+*.rtc
+*.sn*
+*.sa*
+*.sg1
