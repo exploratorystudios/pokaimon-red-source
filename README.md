@@ -1,6 +1,6 @@
 # PokAImon Red
 
-[Click here to download the ips patch!]((https://www.romhacking.net/hacks/9872/))
+[Click here to download the ips patch!](https://www.romhacking.net/hacks/9872/)
 
 PokAImon Red is an enhancement of Pokémon Red focused on making enemy trainers understand the battle in front of them. It keeps the original Kanto story and progression while replacing much of the original move-selection behavior with a compact neural policy that runs inside the Game Boy ROM.
 
