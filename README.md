@@ -1,5 +1,7 @@
 # PokAImon Red
 
+[Click here to download the ips patch!]((https://www.romhacking.net/hacks/9872/))
+
 PokAImon Red is an enhancement of Pokémon Red focused on making enemy trainers understand the battle in front of them. It keeps the original Kanto story and progression while replacing much of the original move-selection behavior with a compact neural policy that runs inside the Game Boy ROM.
 
 Training happens outside the game. Inference does not. The trained network, quantized weights, feature extractor, fixed-point arithmetic, and action selection routine are all compiled into the cartridge image.
