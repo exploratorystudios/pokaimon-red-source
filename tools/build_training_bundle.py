@@ -16,13 +16,20 @@ def digest(path):
 def main():
     roots=[ROOT/'run_all.py',ROOT/'REMOTE_TRAINING.md',
            ROOT/'tools'/'build_training_bundle.py',
-           ROOT/'notebooks'/'pokered_ai_training.ipynb']
+           ROOT/'notebooks'/'pokered_ai_training.ipynb',
+           ROOT/'notebooks'/'pokered_solver_training.ipynb']
     tools=[]
     for p in (ROOT/'tools').glob('*.py'):
         if (p.name.startswith(('nn_','nnbrain','gen1_')) or
                 p.name in ('ai_full_eval.py','parallel_eval.py','run_auto.py')):
             tools.append(p)
     tools.append(ROOT/'tools'/'move_table.json')
+    # the solver teacher and the tools that justify it. `gen1_solver*.py` is
+    # already caught by the gen1_ prefix; these are not, and a bundle without
+    # them ships a --teacher solver flag whose evidence cannot be reproduced.
+    tools+=[ROOT/'tools'/'oracle_eval.py', ROOT/'tools'/'solver_coverage.py',
+            ROOT/'tools'/'teacher_eval.py', ROOT/'tools'/'teacher_trace.py',
+            ROOT/'tools'/'prune_eval.py']
     tools+=[ROOT/'tools'/'rom_trainers.py',ROOT/'tools'/'rom_progression.py',
             ROOT/'tools'/'rom_player.py']
     constants=[ROOT/'constants'/n for n in

@@ -230,7 +230,9 @@ class MCTSBrain:
     def __init__(self, iterations=200, rollout_brain=None, allow_switch=True,
                  seed=0, regret_matching=False, rollout_depth=ROLLOUT_DEPTH,
                  opponent_model=False, use_prior=False, state_keyed=False,
-                 reuse_tree=False):
+                 reuse_tree=False, prune=False, adaptive_min_iterations=0,
+                 adaptive_check_every=40, adaptive_stable_checks=3,
+                 adaptive_top_share=0.45, adaptive_margin=0.10):
         self.iterations = iterations
         self.rollout_brain = rollout_brain
         self.allow_switch = allow_switch
@@ -250,7 +252,38 @@ class MCTSBrain:
         # Re-root at the observed successor next turn instead of rebuilding
         # from scratch. This is safe only with a state-aware key.
         self.reuse_tree = reuse_tree and state_keyed
+        # Drop actions that provably cannot change the state before the tree is
+        # built. The budget is fixed, so every branch that cannot matter is
+        # taken out of the visit distribution as well as out of the rollouts -
+        # and the visit distribution is what becomes the training label.
+        self.prune = prune
+        # Early stopping, ported from the gen 3 rewrite's `gen3_mcts`. This is
+        # not the budget reallocation `AdaptiveBrain` tried and lost with: the
+        # cap is never lowered. A position whose root visit policy has had the
+        # same clear leader for several consecutive checks stops early; an
+        # ambiguous one still receives every iteration it was given. So it buys
+        # wall-clock on the decisions that were never in doubt and changes
+        # nothing about the ones that are.
+        self.adaptive_min_iterations = max(0, int(adaptive_min_iterations))
+        self.adaptive_check_every = max(1, int(adaptive_check_every))
+        self.adaptive_stable_checks = max(1, int(adaptive_stable_checks))
+        self.adaptive_top_share = float(adaptive_top_share)
+        self.adaptive_margin = float(adaptive_margin)
+        self.last_iterations_used = 0
+        self.iterations_spent = 0
         self._state_nodes = {}
+
+    def actions(self, side, other):
+        """The action list this search builds its tree over.
+
+        Every call site must go through here. The descent compares a cached
+        node's action list against a freshly computed one to detect a faint
+        changing the action space, and that comparison is only meaningful if
+        both lists come from the same rule.
+        """
+        if self.prune:
+            return BT.useful_actions(side, other, self.allow_switch)
+        return BT.legal_actions(side, self.allow_switch)
 
     def reset_tree(self):
         """Forget accumulated search state (call between independent battles)."""
@@ -259,8 +292,8 @@ class MCTSBrain:
     def _node_for_state(self, side, other):
         """Return the cached node for a state and whether it was newly created."""
         sig = state_signature(side, other)
-        eacts = BT.legal_actions(side, self.allow_switch)
-        pacts = BT.legal_actions(other, self.allow_switch)
+        eacts = self.actions(side, other)
+        pacts = self.actions(other, side)
         node = self._state_nodes.get(sig)
         if node is not None and node.eacts == eacts and node.pacts == pacts:
             return node, False
@@ -285,15 +318,24 @@ class MCTSBrain:
         tot = sum(vals) or 1.0
         return [v / tot for v in vals]
 
-    def search(self, side, other):
-        """Build the tree and return (root, enemy actions)."""
-        root_e = BT.legal_actions(side, self.allow_switch)
-        root_p = BT.legal_actions(other, self.allow_switch)
+    def search(self, side, other, iterations=None):
+        """Build the tree and return (root, enemy actions).
+
+        `iterations` overrides the configured budget for this call. With
+        `reuse_tree` the root is fetched from the cache, so a second call on the
+        same state *adds* to the tree rather than rebuilding it - which is what
+        lets a cheap probe be deepened without throwing the probe away.
+        """
+        root_e = self.actions(side, other)
+        root_p = self.actions(other, side)
         if self.reuse_tree:
             root, _ = self._node_for_state(side, other)
         else:
             root = Node(root_e, root_p)
-        for _ in range(self.iterations):
+        budget = self.iterations if iterations is None else iterations
+        iterations_used = budget
+        stable_best, stable_count = None, 0
+        for _iteration in range(budget):
             E, P = BT.clone(side), BT.clone(other)
             path = []
             node = root
@@ -325,8 +367,7 @@ class MCTSBrain:
                     if self.reuse_tree:
                         kid, new = self._node_for_state(E, P)
                     else:
-                        kid = Node(BT.legal_actions(E, self.allow_switch),
-                                   BT.legal_actions(P, self.allow_switch))
+                        kid = Node(self.actions(E, P), self.actions(P, E))
                         new = True
                     node.kids[key] = kid
                     if new:
@@ -343,8 +384,8 @@ class MCTSBrain:
                 # 2 on a Rattata that has two moves. POOL never exposed it
                 # because every Pokemon there carries four moves; real trainer
                 # parties do. Compare the lists themselves, both sides.
-                if (node.eacts != BT.legal_actions(E, self.allow_switch)
-                        or node.pacts != BT.legal_actions(P, self.allow_switch)):
+                if (node.eacts != self.actions(E, P)
+                        or node.pacts != self.actions(P, E)):
                     value = rollout(E, P, self.rollout_brain, self.rng,
                                     depth=self.rollout_depth, turns=depth)
                     break
@@ -353,11 +394,35 @@ class MCTSBrain:
                     nd.update_rm(ei, pi, value)
                 else:
                     nd.update(ei, pi, value)
+            done = _iteration + 1
+            if (self.adaptive_min_iterations
+                    and done >= self.adaptive_min_iterations
+                    and done % self.adaptive_check_every == 0
+                    and len(root.ne) > 1):
+                ranked = sorted(range(len(root.ne)),
+                                key=lambda i: root.ne[i], reverse=True)
+                best, second = ranked[0], ranked[1]
+                observed = max(1, sum(root.ne))
+                share = root.ne[best] / observed
+                margin = (root.ne[best] - root.ne[second]) / observed
+                if (share >= self.adaptive_top_share
+                        and margin >= self.adaptive_margin):
+                    if best == stable_best:
+                        stable_count += 1
+                    else:
+                        stable_best, stable_count = best, 1
+                    if stable_count >= self.adaptive_stable_checks:
+                        iterations_used = done
+                        break
+                else:
+                    stable_best, stable_count = None, 0
+        self.last_iterations_used = iterations_used
+        self.iterations_spent += iterations_used
         return root, root_e
 
     def choose(self, side, other, rng):
         # the brain is written for the enemy side; `side` is whoever is asking
-        acts = BT.legal_actions(side, self.allow_switch)
+        acts = self.actions(side, other)
         if len(acts) == 1:
             return acts[0]
         root, root_e = self.search(side, other)
@@ -395,3 +460,116 @@ class MCTSBrain:
         root, root_e = self.search(side, other)
         tot = sum(root.ne) or 1
         return [c / tot for c in root.ne], root_e
+
+
+class AdaptiveBrain:
+    """MCTS that spends its budget where the budget changes the answer.
+
+    A flat budget spends the same 200 iterations on a position that is already
+    decided and on one that is genuinely balanced. Measured against a 6000
+    iteration reference over 645 whole-game decisions, those are not the same
+    problem:
+
+        enemy value        agreement at 200 iterations
+        |v| >= 0.75              50 - 81%
+        |v| <  0.40              ~35%
+
+    Agreement is U-shaped in position value. Decided positions usually have one
+    obvious action that a shallow search already finds; the contested middle is
+    where 200 iterations resolve nothing, and it is a third of all decisions.
+
+    So: probe cheaply, read the position value, and re-search only the
+    contested ones. `search` accumulates into the reused tree, so the probe is
+    not wasted - a contested position ends up with `deep` iterations total, not
+    `probe + deep`.
+
+    MEASURED, AND IT DOES NOT WORK. Keep it for the record; do not reach for it
+    without re-running the control. Over 645 whole-game decisions against a
+    6000-iteration reference:
+
+        flat 200 iterations                 49.0%
+        adaptive 100/1200/0.40 (424 mean)   54.3%
+        flat 424 iterations                 59.1%
+
+    The reallocation does exactly what it was built to do - the contested band
+    goes from 40.6% to 60.4% - and still loses to simply spending the same
+    total uniformly. The premise was that decided positions are cheap to get
+    right, so cutting them from 200 to 100 would be nearly free. They are ~70%
+    of all decisions and it is not free: what that costs is more than the
+    contested third gains.
+
+    The useful finding underneath is the flat one. 200 -> 424 iterations is
+    worth +10.1 points of agreement, which is the largest single improvement
+    measured on this teacher, and it needs none of this machinery.
+
+    Reproduce with:
+        python teacher_trace.py --upto '' --battles 64 --iters 200 \
+            --deep 6000 --adaptive 100,1200,0.40 --sweep 424 --quiet --no-exact
+    """
+    label = 'adaptive MCTS'
+
+    def __init__(self, probe=100, deep=1200, contested=0.40, **kw):
+        kw.setdefault('state_keyed', True)
+        kw.setdefault('reuse_tree', True)
+        self.inner = MCTSBrain(iterations=probe, **kw)
+        self.probe, self.deep, self.contested = probe, deep, contested
+        # what the reallocation actually did, for the generator to report
+        self.probed = self.deepened = 0
+        self.iterations_spent = 0
+
+    # the recorder talks to a brain through these
+    @property
+    def allow_switch(self):
+        return self.inner.allow_switch
+
+    def actions(self, side, other):
+        return self.inner.actions(side, other)
+
+    def reset_tree(self):
+        self.inner.reset_tree()
+
+    @staticmethod
+    def _position_value(root, n):
+        """How the enemy stands, over actions visited enough to mean anything.
+
+        Reading every action would let a single lucky rollout on a one-visit
+        branch decide that a lost position is fine, which is the same failure
+        that makes raw action values unusable as labels.
+        """
+        floor = max(2, int(0.05 * max(1, n)))
+        seen = [i for i in range(len(root.ne)) if root.ne[i] >= floor]
+        if not seen:
+            seen = [i for i in range(len(root.ne)) if root.ne[i] > 0]
+        if not seen:
+            return 0.0
+        return max(root.we[i] / root.ne[i] for i in seen)
+
+    def _run(self, side, other):
+        root, root_e = self.inner.search(side, other, iterations=self.probe)
+        self.probed += 1
+        self.iterations_spent += self.probe
+        v = self._position_value(root, sum(root.ne))
+        if abs(v) < self.contested and self.deep > self.probe:
+            extra = self.deep - self.probe
+            root, root_e = self.inner.search(side, other, iterations=extra)
+            self.deepened += 1
+            self.iterations_spent += extra
+        return root, root_e
+
+    def visit_policy(self, side, other):
+        root, root_e = self._run(side, other)
+        tot = sum(root.ne) or 1
+        return [c / tot for c in root.ne], root_e
+
+    def action_values(self, side, other):
+        root, root_e = self._run(side, other)
+        return ([(root.we[i] / root.ne[i]) if root.ne[i] else None
+                 for i in range(len(root_e))], root_e)
+
+    def choose(self, side, other, rng):
+        acts = self.actions(side, other)
+        if len(acts) == 1:
+            return acts[0]
+        root, root_e = self._run(side, other)
+        best = max(range(len(root_e)), key=lambda i: root.ne[i])
+        return root_e[best]

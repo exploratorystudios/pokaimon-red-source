@@ -460,7 +460,14 @@ wEnemySubstituteHP:: db
 ; used for TestBattle (unused in non-debug builds)
 wTestBattlePlayerSelectedMove:: db
 
-	ds 1
+; Party slot the learned policy wants to switch to, plus one; 0 means "no
+; switch". Written during move selection, when the policy's argmax over all six
+; output slots lands on one of the two switch logits, and consumed at action
+; time by AIPolicyTrySwitch. It is only a *request*: EnemySendOutFirstMon
+; re-validates that the slot is still alive and not already active, because the
+; enemy can faint between the two points and the same send-out path also runs at
+; battle start and after a KO.
+wAIPolicySwitchTarget:: db
 
 ; 0=regular, 1=mimic, 2=above message box (relearn, heal pp..)
 wMoveMenuType:: db

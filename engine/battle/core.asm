@@ -413,6 +413,8 @@ MainInBattleLoop:
 .enemyMovesFirst
 	ld a, $1
 	ldh [hWhoseTurn], a
+	callfar AIPolicyTrySwitch
+	jr c, .AIActionUsedEnemyFirst
 	callfar TrainerAI
 	jr c, .AIActionUsedEnemyFirst
 	call ExecuteEnemyMove
@@ -451,6 +453,8 @@ MainInBattleLoop:
 	call DrawHUDsAndHPBars
 	ld a, $1
 	ldh [hWhoseTurn], a
+	callfar AIPolicyTrySwitch
+	jr c, .AIActionUsedPlayerFirst
 	callfar TrainerAI
 	jr c, .AIActionUsedPlayerFirst
 	call ExecuteEnemyMove
@@ -1320,6 +1324,43 @@ EnemySendOutFirstMon:
 	ld [wWhichPokemon], a
 	jr .next3
 .next
+; A learned-policy switch names the party slot it wants (plus one). Consume the
+; request here and clear it immediately, so it can fire at most once and cannot
+; leak into the send-outs at battle start or after a KO. It is re-validated
+; rather than trusted: the enemy can faint between the request and this point,
+; and a fainted or already-active target falls through to the normal search.
+	ld a, [wAIPolicySwitchTarget]
+	and a
+	jr z, .searchForFirstAlive
+	push af
+	xor a
+	ld [wAIPolicySwitchTarget], a
+	pop af
+	dec a
+	ld b, a
+	ld a, [wEnemyMonPartyPos]
+	cp b
+	jr z, .searchForFirstAlive         ; already out
+	ld a, [wEnemyPartyCount]
+	cp b
+	jr c, .searchForFirstAlive         ; out of range
+	jr z, .searchForFirstAlive
+	ld hl, wEnemyMon1
+	ld a, b
+	push bc
+	ld bc, PARTYMON_STRUCT_LENGTH
+	call AddNTimes
+	pop bc
+	inc hl
+	ld a, [hli]
+	ld c, a
+	ld a, [hl]
+	or c
+	jr z, .searchForFirstAlive         ; fainted since the request
+	ld a, b
+	ld [wWhichPokemon], a
+	jr .next3
+.searchForFirstAlive
 	ld b, $ff
 .next2
 	inc b

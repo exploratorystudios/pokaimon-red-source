@@ -385,6 +385,8 @@ AIPolicyChooseTrainerMove:
 	ld a, [wAIPolicyUnit]
 	cp $ff
 	jr z, .noMove
+	call AIPolicyPickSwitch          ; may set wAIPolicySwitchTarget
+	ld a, [wAIPolicyUnit]
 	ld c, a
 	ld hl, wBuffer
 	xor a
@@ -404,6 +406,160 @@ AIPolicyChooseTrainerMove:
 	scf
 	ret
 .noMove
+	and a
+	ret
+
+; ---------------------------------------------------------------------------
+; Switch slots.  Output slots 4 and 5 address the first and second *living*
+; benched Pokemon in party order - the same rolling window as
+; nn_features_lean.live_bench, so as team-mates faint the survivors slide
+; forward and every party member becomes reachable over a battle.  The window is
+; why this cannot simply index the party: slot 4 is "first living bench mon",
+; not "party slot 1".
+;
+; The score to beat is the winning move's, left in wAIPolicyAcc by the caller.
+; Losing to it is the common case: the teacher picks a switch in well under half
+; of positions, and the policy in fewer still.
+;
+; Records a request only.  Switching here would be wrong - move selection runs
+; before the turn resolves, and the enemy may faint before it ever acts.
+AIPolicyPickSwitch:
+	xor a
+	ld [wAIPolicySwitchTarget], a
+	ld a, [wEnemyPartyCount]
+	cp 2
+	ret c                              ; nothing to switch to
+	ld hl, wAIPolicyOutput + 3 * NUM_MOVES
+	ld c, 0                            ; window position, 0 or 1
+.nextSlot
+	push hl
+	call AIPolicyBenchSlot             ; b = party index, carry set if it exists
+	jr nc, .skipSlot
+	pop hl
+	push hl
+	push bc
+	call AIPolicyScoreBeatsBest        ; carry set when [hl] > wAIPolicyAcc
+	pop bc
+	jr nc, .skipSlot2
+	ld a, b
+	inc a                              ; stored plus one; 0 means no switch
+	ld [wAIPolicySwitchTarget], a
+	; adopt this score as the new best, so slot 5 must beat slot 4 as well
+	pop hl
+	push hl
+	ld a, [hli]
+	ld [wAIPolicyAcc], a
+	ld a, [hli]
+	ld [wAIPolicyAcc + 1], a
+	ld a, [hl]
+	ld [wAIPolicyAcc + 2], a
+.skipSlot2
+	pop hl
+	jr .advanceSlot
+.skipSlot
+	pop hl
+.advanceSlot
+	inc hl
+	inc hl
+	inc hl
+	inc c
+	ld a, c
+	cp AI_POLICY_NOUT - NUM_MOVES
+	jr nz, .nextSlot
+	ret
+
+; In: c = window position.  Out: carry set and b = party index of the c'th
+; living non-active enemy Pokemon.
+AIPolicyBenchSlot:
+	push hl
+	ld a, [wEnemyPartyCount]
+	ld b, a
+	ld hl, wEnemyMon1HP
+	ld d, 0                            ; party index
+	ld e, 0                            ; living bench seen so far
+.loop
+	ld a, [wEnemyMonPartyPos]
+	cp d
+	jr z, .next                        ; the active one is not on the bench
+	ld a, [hli]
+	or [hl]
+	dec hl
+	jr z, .next                        ; fainted
+	ld a, e
+	cp c
+	jr z, .found
+	inc e
+.next
+	push bc
+	ld bc, PARTYMON_STRUCT_LENGTH
+	add hl, bc
+	pop bc
+	inc d
+	ld a, d
+	cp b
+	jr nz, .loop
+	pop hl
+	and a                              ; no such bench slot
+	ret
+.found
+	ld b, d
+	pop hl
+	scf
+	ret
+
+; Carry set when the three-byte signed score at hl exceeds wAIPolicyAcc.
+AIPolicyScoreBeatsBest:
+	inc hl
+	inc hl
+	ld a, [hl]
+	xor $80                            ; bias to unsigned for the comparison
+	ld b, a
+	ld a, [wAIPolicyAcc + 2]
+	xor $80
+	cp b
+	jr c, .yes
+	jr nz, .no
+	dec hl
+	ld a, [hl]
+	ld b, a
+	ld a, [wAIPolicyAcc + 1]
+	cp b
+	jr c, .yes
+	jr nz, .no
+	dec hl
+	ld a, [hl]
+	ld b, a
+	ld a, [wAIPolicyAcc]
+	cp b
+	jr c, .yes
+.no
+	and a
+	ret
+.yes
+	scf
+	ret
+
+; Action-time half.  Called from the battle loop before TrainerAI; returns carry
+; set when it switched, which the caller treats exactly like any other AI action
+; - the enemy forfeits its move this turn, same as vanilla AISwitchIfEnoughMons.
+AIPolicyTrySwitch:
+	ld a, [wAIPolicySwitchTarget]
+	and a
+	ret z
+	; leave the request in place: EnemySendOutFirstMon consumes and clears it,
+	; and re-validates, so a stale request cannot send out a fainted Pokemon
+	ld a, [wIsInBattle]
+	dec a
+	jr z, .cancel                      ; wild battle, nothing to switch
+	ld a, [wLinkState]
+	cp LINK_STATE_BATTLING
+	jr z, .cancel
+	callfar SwitchEnemyMon
+	scf
+	ret
+.cancel
+	xor a
+	ld [wAIPolicySwitchTarget], a
 	and a
 	ret
 

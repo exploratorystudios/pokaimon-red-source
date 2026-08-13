@@ -41,6 +41,22 @@ import gen1_battle as BT
 import gen1_damage as G
 import rom_trainers as RT
 
+_BASE = _LEARN = None
+
+
+def tables():
+    """The base-stat and learnset tables, built once per process.
+
+    `Player.__init__` used to rebuild both from ~150 .asm files each time. One
+    player per run was fine; one per run *per segment* is not, and neither is
+    paying for it again in every worker process.
+    """
+    global _BASE, _LEARN
+    if _BASE is None:
+        _BASE, _LEARN = RT.base_stats(), RT.learnsets()
+    return _BASE, _LEARN
+
+
 GROWTH_NAMES = ['MEDIUM_FAST', 'SLIGHTLY_FAST', 'SLIGHTLY_SLOW',
                 'MEDIUM_SLOW', 'FAST', 'SLOW']
 TRAINER_BONUS = 1.5
@@ -123,6 +139,21 @@ class PlayerMon:
         self.exp = exp_for_level(level, self.growth)
         self.hp_frac = 1.0
         self.status = 0            # carried between battles until a Centre
+        self.led = 0               # battles led, for rotation
+        self.fought = 0            # battles entered at all, for roster rotation
+
+    def state(self):
+        """The mon as plain values; `growth` travels because evolution changes it."""
+        return (self.species, self.is_starter, self.growth, self.exp,
+                self.hp_frac, self.status, self.led, self.fought)
+
+    @classmethod
+    def from_state(cls, st, BASE, LEARN):
+        m = cls.__new__(cls)
+        (m.species, m.is_starter, m.growth, m.exp, m.hp_frac, m.status,
+         m.led, m.fought) = st
+        m.BASE, m.LEARN = BASE, LEARN
+        return m
 
     @property
     def level(self):
@@ -166,12 +197,42 @@ class Player:
     """A team that carries forward across battles."""
 
     def __init__(self, starter='CHARMANDER', level=5, max_team=6, catch=True):
-        self.BASE, self.LEARN = RT.base_stats(), RT.learnsets()
+        self.BASE, self.LEARN = tables()
         self.team = [PlayerMon(starter, level, self.BASE, self.LEARN,
                                is_starter=True)]
         self.max_team = max_team
         self.catch = catch
         self.log = []
+        # every species that has ever been on the team, and how many battles
+        # each of them entered. The point of a playthrough dataset is that the
+        # enemy sees a varied roster, so "what did the player actually own and
+        # actually use" is a measurable property of the run, not a hope.
+        self.owned = {starter}
+        self.usage = {}            # species -> trainer battles entered
+        self.leads = {}            # species -> trainer battles led
+
+    def snapshot(self):
+        """Everything mutable, and nothing derived.
+
+        A segment resumes in another process, so this has to survive pickling.
+        `BASE` and `LEARN` are ~150 parsed .asm files apiece and identical in
+        every process, so they are rebuilt on the far side rather than shipped.
+        """
+        return dict(team=[m.state() for m in self.team],
+                    max_team=self.max_team, catch=self.catch,
+                    owned=set(self.owned), usage=dict(self.usage),
+                    leads=dict(self.leads), log=list(self.log))
+
+    @classmethod
+    def restore(cls, snap):
+        p = cls.__new__(cls)
+        p.BASE, p.LEARN = tables()
+        p.team = [PlayerMon.from_state(st, p.BASE, p.LEARN)
+                  for st in snap['team']]
+        p.max_team, p.catch = snap['max_team'], snap['catch']
+        p.owned, p.usage = set(snap['owned']), dict(snap['usage'])
+        p.leads, p.log = dict(snap['leads']), list(snap['log'])
+        return p
 
     def species(self):
         return [m.species for m in self.team]
@@ -179,7 +240,7 @@ class Player:
     def levels(self):
         return [m.level for m in self.team]
 
-    def consider_catch(self, wild):
+    def consider_catch(self, wild, roster='keep'):
         """Take unseen species, and rotate out dead weight when the box is full.
 
         Without the rotation the team keeps whatever it caught on Route 1 for
@@ -188,29 +249,66 @@ class Player:
         fighting the endgame three-handed. A fresh catch replaces the weakest
         member only when it is actually stronger, which is what stops a level 20
         route catch from displacing a level 50 starter.
+
+        `roster='diverse'` is for data generation rather than for realism. The
+        level test above is a ratchet: once the party out-levels the routes -
+        which happens well before the halfway point, because route encounters
+        stay in the teens while the party climbs past 40 - no catch can ever
+        displace anyone again, and the last two thirds of the game are fought by
+        the same six Pokemon. Measured over a full walk, that is 9 species owned
+        across the entire run.
+
+        Diverse mode replaces the *least used* non-starter instead of the
+        weakest, one slot per area, and the newcomer arrives trained to the
+        party's median level rather than at the level it was found. Both halves
+        matter: rotating on usage keeps species turning over, and training the
+        newcomer is what makes the rotation survivable - a level 14 route catch
+        dropped into a level 45 party is not a team member, it is a free knock
+        out, and the enemy AI would learn from states no real player reaches.
+        Levelling to the party median rather than above it keeps the curve the
+        rest of this module is calibrated against.
         """
         if not self.catch:
             return
+        swapped = False
         for lvl, sp in wild:
             have = set(self.species())          # recomputed, or a swap can
             if sp in have or RT.canon(sp)[0] not in META:   # duplicate a species
                 continue
-            mon = PlayerMon(sp, lvl, self.BASE, self.LEARN)
+            if roster == 'diverse' and sp in self.owned:
+                continue           # re-catching what has already been used adds
+                                   # no coverage, and costs a slot that a new
+                                   # species could have had
+            join = lvl
+            if roster == 'diverse' and self.team:
+                lv = sorted(self.levels())
+                join = max(lvl, lv[len(lv) // 2])
+            mon = PlayerMon(sp, join, self.BASE, self.LEARN)
             if mon.battle_mon() is None:
                 continue
             if len(self.team) < self.max_team:
                 self.team.append(mon)
-                self.log.append(('catch', f'{sp.title()} L{lvl}'))
+                self.owned.add(sp)
+                self.log.append(('catch', f'{sp.title()} L{join}'))
                 continue
             # the starter is never rotated out; players do not box it
             droppable = [m for m in self.team if not m.is_starter]
             if not droppable:
                 continue
-            weakest = min(droppable, key=lambda m: m.level)
-            if lvl > weakest.level:
-                self.team[self.team.index(weakest)] = mon
-                self.log.append(('swap', f'{weakest.species.title()} '
-                                         f'L{weakest.level} -> {sp.title()} L{lvl}'))
+            if roster == 'diverse':
+                if swapped:
+                    continue       # one turnover per area, or nothing on the
+                                   # team ever accumulates a history
+                out = min(droppable, key=lambda m: (m.fought, m.level))
+                swapped = True
+            else:
+                out = min(droppable, key=lambda m: m.level)
+                if join <= out.level:
+                    continue
+            self.team[self.team.index(out)] = mon
+            self.owned.add(sp)
+            self.log.append(('swap', f'{out.species.title()} '
+                                     f'L{out.level} -> {sp.title()} L{join}'))
 
     def award(self, defeated, participants=None):
         """Experience goes to the Pokemon that *took part*, not the whole box.
@@ -229,11 +327,24 @@ class Player:
             for m in pool:
                 self.log += m.gain(per)
 
-    def battle_team(self, size=3, foe=None):
+    def battle_team(self, size=3, foe=None, rotate=False):
         """The Pokemon taken into this fight, strongest matchup leading.
 
         Returns (battle mons, the PlayerMon objects behind them) so experience
         can be awarded to exactly the participants.
+
+        `rotate` spreads the lead across the roster instead of always sending
+        the best counter. The default ordering is "hardest counter first", which
+        is realistic for a player optimising each fight but produces a badly
+        skewed distribution for training and evaluation: one Pokemon that happens
+        to counter most of the roster ends up in front of the AI for a large
+        share of all decisions. Measured on the shipped model, a single Haunter
+        accounted for 3,295 of 3,499 decisions in which the enemy had no
+        damaging move at all - 38% of every decision in the benchmark, all of
+        them states where the enemy's policy cannot matter.
+
+        Rotating orders by fewest battles led, then by matchup, so the AI faces
+        a spread of opponents. The starter still always travels.
         """
         mons = []
         for pm in self.team:
@@ -255,15 +366,45 @@ class Player:
         # whoever is already strongest, the starter stops participating and
         # stalls - a full run left Charmeleon at level 24 while the rest of the
         # team reached 58. Players do not play that way.
-        chosen = [p for p in mons if p[0].is_starter][:1]
-        chosen += [p for p in mons if not p[0].is_starter][:max(0, size - len(chosen))]
+        if rotate:
+            # fewest battles led first, matchup only as a tie-break, so the lead
+            # moves around the roster instead of settling on one hard counter
+            base = {id(pm): i for i, (pm, _) in enumerate(mons)}
+            mons.sort(key=lambda p: (p[0].led, base[id(p[0])]))
+            chosen = mons[:max(1, size)]
+            if not any(pm.is_starter for pm, _ in chosen):
+                starter = [p for p in mons if p[0].is_starter][:1]
+                if starter:
+                    chosen = chosen[:max(0, size - 1)] + starter
+        else:
+            chosen = [p for p in mons if p[0].is_starter][:1]
+            chosen += [p for p in mons if not p[0].is_starter][:max(0, size - len(chosen))]
+        # evolutions rename a member in place, so the roster picks up species
+        # here rather than only at catch time
+        self.owned.update(self.species())
+        for pm, _ in chosen:
+            pm.fought += 1
+            self.usage[pm.species] = self.usage.get(pm.species, 0) + 1
+        if chosen:
+            chosen[0][0].led += 1
+            lead = chosen[0][0].species
+            self.leads[lead] = self.leads.get(lead, 0) + 1
         return [bm for _, bm in chosen], [pm for pm, _ in chosen]
 
-    def grind(self, wild, battles, rng):
+    def grind(self, wild, battles, rng, spread=False):
         """Experience from wild encounters on this route, not simulated.
 
         No trainer bonus, awarded to the lead - which is what a player levelling
         a starter through the grass actually does.
+
+        `spread` adds a second, equal pass aimed at whoever is furthest behind,
+        capped at the lead's level. It is additive rather than a redistribution
+        on purpose: dividing the same experience over six Pokemon would drop the
+        top of the curve, and the whole `wild_battles` knob is calibrated
+        against the gym leaders' levels through exactly that top. So the lead
+        gets what it always got - Brock still meets a level 14-15 party - and
+        the bench catches up on top of it, which is what a player raising a new
+        team member actually spends the extra time in the grass doing.
         """
         if not wild or battles <= 0 or not self.team:
             return
@@ -274,6 +415,19 @@ class Player:
             if not meta:
                 continue
             self.log += lead.gain(int(meta['base_exp'] * lvl / 7))
+        if not spread:
+            return
+        for _ in range(battles):
+            top = max(m.level for m in self.team)
+            behind = [m for m in self.team if m.level < top]
+            if not behind:
+                break
+            worst = min(behind, key=lambda m: m.level)
+            lvl, sp = rng.choice(wild)
+            meta = META.get(RT.canon(sp)[0])
+            if not meta:
+                continue
+            self.log += worst.gain(int(meta['base_exp'] * lvl / 7))
 
     def heal(self):
         """A Pokemon Centre: full health and status cleared, for everyone."""

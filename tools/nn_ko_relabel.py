@@ -47,6 +47,10 @@ def main():
                     help='KO-row copies in training; integrated recipe is 1')
     ap.add_argument('--repair-dead-certain', action='store_true',
                     help='only for historical datasets with feature 2 always zero')
+    ap.add_argument('--no-force-finishes', action='store_true',
+                    help='leave the labels alone. force_finishes rewrites any '
+                         'label to the biggest available KO, which repairs an '
+                         'MCTS teacher and overrides a solver one')
     ap.add_argument('--seed', type=int, default=8675309)
     a = ap.parse_args()
     if a.repeat < 1:
@@ -62,7 +66,7 @@ def main():
                          '--repair-dead-certain for a historical archive')
     if a.repair_dead_certain:
         X = repair_certain(X)
-    Y, changed = force_finishes(X, Y, M)
+    Y, changed = (Y, 0) if a.no_force_finishes else force_finishes(X, Y, M)
     rng = np.random.default_rng(a.seed)
     order = rng.permutation(len(X)); cut = int(.8 * len(X))
     tr, te = order[:cut], order[cut:]
@@ -73,16 +77,30 @@ def main():
     meta = dict(format_version=np.int64(C.FORMAT_VERSION),
                 feature_schema=np.str_(C.SCHEMA), pool_version=np.int64(C.POOL_VERSION), ko_repeat=np.int64(a.repeat),
                 split_seed=np.int64(a.seed))
+    # provenance is per row, so it follows the shuffle and the oversampling
+    # rather than the file. Without this the benchmark cannot be broken down by
+    # outcome, which is the one breakdown that says whether the policy is
+    # learning from battles the enemy actually won.
+    prov = d['prov'] if 'prov' in d and len(d['prov']) == len(X) else None
+    ptr = {'prov': np.asarray(prov, np.int8)[train_idx]} if prov is not None else {}
+    pte = {'prov': np.asarray(prov, np.int8)[te]} if prov is not None else {}
     np.savez_compressed(a.train, X=X[train_idx], Y=Y[train_idx], M=M[train_idx],
-                        pipeline_stage=np.str_('ko_train'), **meta)
+                        pipeline_stage=np.str_('ko_train'), **meta, **ptr)
     np.savez_compressed(a.bench, X=X[te], Y=Y[te], M=M[te],
-                        pipeline_stage=np.str_('ko_benchmark'), **meta)
+                        pipeline_stage=np.str_('ko_benchmark'), **meta, **pte)
     C.validate_dataset(X[train_idx], Y[train_idx], M[train_idx], a.train)
     certain = sum(any(X[i,j*PM+2] > .5 and M[i,j] > 0 for j in range(NM)) for i in range(len(X)))
     likely = sum(any(X[i,j*PM+3] > .5 and M[i,j] > 0 for j in range(NM)) for i in range(len(X)))
     mode = 'historical repair' if a.repair_dead_certain else 'fresh exact feature'
     print(f'rows {len(X):,}; mode: {mode}; certain-KO {certain:,}; expected-KO {likely:,}')
     print(f'forced labels changed {changed:,}; train {len(train_idx):,}; held out {len(te):,}')
+    if prov is None:
+        print('no per-row provenance carried through; outcome breakdowns will '
+              'not be available on this split')
+    else:
+        p = np.asarray(prov)
+        print(f'provenance carried: {100*(p[:,1]==1).mean():.1f}% of rows from '
+              f'battles the enemy won, {100*(p[:,0]==1).mean():.1f}% from bosses')
 
 if __name__ == '__main__':
     main()

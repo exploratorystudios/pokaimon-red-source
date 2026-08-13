@@ -108,7 +108,7 @@ class RecordingBrain:
         self.X, self.Y, self.M = X, Y, M
 
     def choose(self, side, other, rng):
-        acts = BT.legal_actions(side, self.mcts.allow_switch)
+        acts = self.mcts.actions(side, other)
         if len(acts) == 1:
             return acts[0]
         feats = NF.extract(side, other)

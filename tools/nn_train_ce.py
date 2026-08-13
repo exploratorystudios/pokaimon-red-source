@@ -95,7 +95,14 @@ def main():
     X, T, M = load(ds, temp, onehot)
     Yraw_all = np.load(ds)['Y']
     W = row_weights(Yraw_all, M) if '--no-weight' not in sys.argv else np.ones(len(X), np.float32)
-    rng = np.random.default_rng(4242)
+    # The init/shuffle seed is worth a CLI flag because it is worth *sweeping*:
+    # holding data and recipe fixed and changing only this moved full-battle win
+    # rate from 26.4% to 38.4% across three seeds. Any comparison of two recipes
+    # from one training run each is reading that noise.
+    seed = 4242
+    if '--seed' in sys.argv:
+        seed = int(sys.argv[sys.argv.index('--seed') + 1])
+    rng = np.random.default_rng(seed)
     idx = rng.permutation(len(X))
     nte = int(0.2 * len(X))
     te, tr = idx[:nte], idx[nte:]

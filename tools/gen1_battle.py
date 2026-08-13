@@ -427,6 +427,75 @@ def legal_actions(side, allow_switch=True):
     return acts
 
 
+def dead_move(me, foe, i):
+    """True when move `i` provably cannot change anything in this state.
+
+    Provably, not probably. Every clause here is a fact about the state, not a
+    judgement about which of two real options is better - the difference
+    between the two is the difference between removing noise and encoding an
+    opinion, and `nn_annotate.dominated_by` is the standing evidence that the
+    second one measures worse.
+
+    Note what is deliberately absent: confusion, leech seed, the screens, mist
+    and haze all do something in `apply_effect`, so none of them is dead, even
+    though the 60-feature vector cannot express any of them. A move being
+    invisible to the features is not the same as a move being useless, and
+    conflating the two is how Supersonic came to be treated as a no-op.
+    """
+    rec = MOVETABLE[G.MOVES[me['moves'][i]]]
+    eff = rec['effect']
+
+    if eff == EF.FORCED_SWITCH:
+        return True                       # Whirlwind and Roar simply fail
+
+    if rec['power'] > 0:
+        # an attack the target is immune to does nothing at all
+        return G.type_multiplier(rec['type'], tuple(foe['types'])) == 0
+
+    if eff == HEAL_EFFECT:
+        # Rest at full health still buys nothing, and costs two turns asleep
+        return me['hp'] >= me['maxhp']
+
+    info = ST.status_from_move(rec)
+    if info is not None:
+        # a status move that cannot land is a wasted turn, and re-applying a
+        # status to an already-statused target is the single most common
+        # self-evident error the teacher makes
+        chance, _ = ST.landing_chance(rec, foe['status'], tuple(foe['types']))
+        return chance <= 0.0
+
+    seff = SG.stat_effect(rec)
+    if seff is not None:
+        stat, delta, on_self, _ = seff
+        target = me if on_self else foe
+        cur = target.get('stages', {}).get(stat, 0)
+        # already pinned at the end the move pushes toward
+        return (delta > 0 and cur >= 6) or (delta < 0 and cur <= -6)
+
+    return False
+
+
+def useful_actions(side, other, allow_switch=True):
+    """`legal_actions` minus the moves that provably cannot accomplish anything.
+
+    The search spends its whole budget on the actions it is handed. Handing it
+    branches where it re-applies sleep to a sleeping target does not just waste
+    the iterations spent there - it dilutes the visit distribution across more
+    actions, which is what the confidence filter downstream then reads as
+    uncertainty.
+
+    Never returns an empty list: if every move is dead the position is real and
+    the search still has to choose something.
+    """
+    me, foe = side.cur, other.cur
+    moves = [i for i in range(len(me['moves'])) if not dead_move(me, foe, i)]
+    if not moves:
+        moves = list(range(len(me['moves'])))
+    if allow_switch:
+        moves += [('switch', i) for i in side.alive() if i != side.active]
+    return moves
+
+
 def step(E, P, ea, pa, rng):
     """Advance one turn. Returns False once either side is wiped out."""
     for side, act in ((E, ea), (P, pa)):

@@ -143,7 +143,7 @@ def sleep_window_finish(x, M_row):
 
 
 def annotate(X, Y, M, report=False, take_kills=True, fix_dominated=False,
-             sleep_window=False, min_confidence=0.0):
+             sleep_window=False, min_confidence=0.0, prov=None):
     """`min_confidence` drops rows where the search never committed.
 
     Labels are visit shares. When the winning action holds only a small share,
@@ -153,6 +153,12 @@ def annotate(X, Y, M, report=False, take_kills=True, fix_dominated=False,
     over-represented among them (winning share 0.339 against 0.409 for moves)
     because a six-Pokemon team offers up to nine actions for 300 iterations to
     split between.
+
+    `prov` is the per-row (boss, enemy won) provenance the playthrough
+    generator attaches. It carries no information this function uses, but this
+    function drops rows, so it has to be subset alongside them or the outcome
+    signal cannot be recovered downstream - which is what used to happen, and
+    is why nn_outcome_filter.py could only ever be run on raw datasets.
 
     That is the mechanism behind the policy switching on 57% of its turns while
     its labels only chose switch 27% of the time - the same amplification the
@@ -225,7 +231,9 @@ def annotate(X, Y, M, report=False, take_kills=True, fix_dominated=False,
         print(f'  dropped {weak:,} rows the search was unsure of')
         print(f'  dropped {dropped:,} rows left with <2 options')
         print(f'  kept {len(keep):,} of {len(X):,} rows')
-    return X[keep], Y[keep], M[keep]
+    if prov is None:
+        return X[keep], Y[keep], M[keep]
+    return X[keep], Y[keep], M[keep], np.asarray(prov)[keep]
 
 
 def main():
@@ -248,13 +256,27 @@ def main():
     for f in flags:
         if f.startswith('--min-confidence='):
             conf = float(f.split('=', 1)[1])
-    X2, Y2, M2 = annotate(X, Y, M, report=True,
-                          sleep_window='--sleep-window' in flags,
-                          min_confidence=conf)
+    prov = d['prov'] if 'prov' in d and len(d['prov']) == len(X) else None
+    # `--no-take-kills` matters for a solver-labelled set. Redirecting a label
+    # onto the hardest-hitting available KO was a repair for an MCTS teacher
+    # that passed up a lethal hit 13.1% of the time. The solver does not: it
+    # already values the KO exactly, and may be declining it on purpose when the
+    # KO is only *expected* and the safer line wins more often. Overriding that
+    # replaces an optimal label with a heuristic one.
+    out = annotate(X, Y, M, report=True,
+                   take_kills='--no-take-kills' not in flags,
+                   sleep_window='--sleep-window' in flags,
+                   min_confidence=conf, prov=prov)
+    X2, Y2, M2 = out[:3]
     C.validate_dataset(X2, Y2, M2, dst)
+    extra = {'prov': np.asarray(out[3], np.int8)} if prov is not None else {}
+    if prov is None:
+        print('  no per-row provenance in the source; the win/lose signal will '
+              'not reach the training set')
     np.savez_compressed(dst, X=X2, Y=Y2, M=M2,
                         format_version=np.int64(C.FORMAT_VERSION),
-                        feature_schema=np.str_(C.SCHEMA), pool_version=np.int64(C.POOL_VERSION))
+                        feature_schema=np.str_(C.SCHEMA),
+                        pool_version=np.int64(C.POOL_VERSION), **extra)
 
     best2 = np.argmax(np.where(M2 > 0, Y2, -1e9), axis=1)
     bad2 = sum(1 for i in range(len(X2))
