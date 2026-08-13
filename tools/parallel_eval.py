@@ -36,11 +36,50 @@ def _build(spec):
         return FE.SwitchBrain()
     if kind == 'mcts':
         return MC.MCTSBrain(rollout_brain=FE.StatusBrain(), **kw)
+    if kind == 'nnmcts':
+        # the shipped policy used as prior + rollout inside the search
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nn_mcts import NNGuidedMCTS
+        kw = dict(kw)
+        kw.pop('path_dir', None)
+        return NNGuidedMCTS(kw.pop('model'), **kw)
     if kind == 'nnfixed':
         # the model as the Game Boy computes it, integer for integer
         sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
         from nnbrain_fixed import NNBrainFixed
         return NNBrainFixed(kw['model'])
+    if kind == 'nnshared':
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nn_shared_head import SharedHeadBrain
+        return SharedHeadBrain(kw['model'])
+    if kind == 'nnmoves':
+        # The ROM as it behaved *before* the switch logits were wired up:
+        # AIPolicyChooseTrainerMove reduced only the first four output slots, so
+        # the two switch logits were computed and discarded. Emulating that here
+        # is the only way to measure what wiring them up is worth, because the
+        # host brain has always been allowed to switch.
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_fixed import NNBrainFixed
+        import nn_features_lean as _NF
+
+        class NNMovesOnly(NNBrainFixed):
+            label = 'NN fixed-point, moves only (old ROM)'
+
+            def choose(self, side, other, rng):
+                acts = [a for a in BT.legal_actions(side, False)]
+                if not acts:
+                    return BT.legal_actions(side, True)[0]
+                if len(acts) == 1:
+                    return acts[0]
+                out = self.scores(_NF.extract(side, other))
+                best, bv = None, None
+                for a in acts:
+                    i = _NF.action_index(side, a)
+                    if i is not None and (bv is None or out[i] > bv):
+                        best, bv = a, out[i]
+                return best if best is not None else acts[0]
+
+        return NNMovesOnly(kw['model'])
     if kind == 'nnlean':
         sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
         from nnbrain_lean import NNBrainLean

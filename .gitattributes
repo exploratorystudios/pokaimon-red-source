@@ -15,6 +15,10 @@
 *.wav binary
 *.blk binary
 *.pic binary
+# Trained models. Without this the catch-all `* text eol=lf` above rewrites
+# CRLF byte pairs inside the archive and the stored blob no longer matches the
+# file on disk - silently, because git only warns.
+*.npz binary
 
 # Declare files that will always have CRLF line endings on checkout.
 *.patch.template text eol=crlf linguist-language=INI

@@ -30,7 +30,10 @@ __pycache__/
 
 # generated AI data and experiments
 *.npz
+# datasets stay out; shipped models are tracked by exception, and each new one
+# needs adding here or `git add -A` will skip it in silence
 !models/nn60_c70.npz
+!models/nn60_solver.npz
 out/
 out_*/
 *.jsonl

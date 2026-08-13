@@ -29,6 +29,32 @@ import gen1_status as ST
 
 NMOVES = 4
 MAX_SWITCH = 2
+# Feature 50 is the *opponent's* living count over three. Every dataset ever
+# generated capped the player at three Pokemon (`team_size=3`), so the trained
+# range is exactly {1/3, 2/3, 1} and the model has never seen a value above 1.0.
+#
+# The ROM already agrees: `AIPolicyThirdsQ6` clamps its argument at 3 before
+# scaling, so a six-Pokemon player still reports 63/64. Capping here makes the
+# host say the same thing instead of emitting 4/3, 5/3 or 2.0 for a party the
+# model was never trained on - it keeps host and ROM aligned rather than fixing
+# a ROM bug, and it holds if `team_size` is ever raised during generation.
+#
+# It is deliberately NOT a rescale to alive/party_size. Feature 49 spans to 2.0
+# in training (the enemy side was always real parties), which shows the pair was
+# learned as counts over three rather than as fractions. Rescaling would send
+# 0.5 for a player at three-of-six and the model would read that as 1.5 Pokemon
+# left, corrupting the cases that are correct today.
+#
+# NOTE the same clamp is wrong for feature 49 and the ROM applies it there too:
+# the enemy side *was* trained across parties of one to six, so clamping costs
+# real information. That is a ROM-side bug, measured at 0.60% of all decisions
+# (3.48% of the 15.8% of states where the enemy has four or more alive).
+#
+# Every existing dataset has max(f50) == 1.0 exactly, so this is a no-op on all
+# recorded data: no regeneration, no retraining, no SCHEMA bump. Set to None to
+# restore the raw ratio for A/B measurement.
+_cap_env = os.environ.get('NN_FOE_ALIVE_CAP', '1.0')
+FOE_ALIVE_CAP = None if _cap_env.lower() in ('none', 'off', '') else float(_cap_env)
 NOUT = NMOVES + MAX_SWITCH
 PER_MOVE = 10
 NFEAT = NMOVES * PER_MOVE + 20
@@ -139,7 +165,10 @@ def extract(side, other):
     f += [me['hp'] / me['maxhp'], foe['hp'] / foe['maxhp']]
     f += status_bits(me) + status_bits(foe)
     f += [1.0 if BT.effective_speed(me) >= BT.effective_speed(foe) else 0.0]
-    f += [len(side.alive()) / 3.0, len(other.alive()) / 3.0]
+    foe_alive = len(other.alive()) / 3.0
+    if FOE_ALIVE_CAP is not None:
+        foe_alive = min(foe_alive, FOE_ALIVE_CAP)
+    f += [len(side.alive()) / 3.0, foe_alive]
     f += [_clip(best_bench / max(1e-6, cur_ratio), 3.0) / 3.0]
     # 52..59: stat stages, four per side, normalised to [-1, 1]. This function
     # existed and was never called: the policy could not see a boost or a drop,

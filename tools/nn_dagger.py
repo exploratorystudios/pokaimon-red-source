@@ -36,7 +36,7 @@ class PolicyBrain:
     """Acts with the trained net; every state it reaches is labelled by MCTS."""
 
     def __init__(self, path, mcts, X, Y, M, epsilon=0.15, rng=None,
-                 label_every=1):
+                 label_every=1, teacher_acts=False):
         m = np.load(path)
         C.validate_model(m, path)
         self.W1 = m['W1'].astype(np.float32) * m['W1_scale']
@@ -52,6 +52,12 @@ class PolicyBrain:
         # cost. Sampling one in N buys a near-linear speedup for a fraction of
         # the information.
         self.label_every = max(1, label_every)
+        # Base generation: the teacher both acts and labels, so the states
+        # collected are the *teacher's* trajectory rather than the policy's.
+        # DAgger deliberately wants the policy's states; a base imitation set
+        # wants the teacher's. The search already runs every turn to produce the
+        # label, so acting on its result costs nothing extra.
+        self.teacher_acts = teacher_acts
         self._seen = 0
 
     def _forward(self, x):
@@ -80,6 +86,8 @@ class PolicyBrain:
             self.Y.append(y)
             self.M.append(m)
 
+        if self.teacher_acts:
+            return root_e[max(range(len(root_e)), key=lambda i: vals[i])]
         return self._act(side, acts, feats)
 
     def _act(self, side, acts, feats):

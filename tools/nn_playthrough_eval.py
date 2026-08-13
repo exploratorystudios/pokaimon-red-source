@@ -150,21 +150,34 @@ def main():
     ap.add_argument('--reference', action='store_true',
                     help='also run the damage and status heuristics')
     ap.add_argument('--procs', type=int, default=cpu_count() or 1)
+    ap.add_argument('--team-size', type=int, default=3,
+                    help="player party size; the ROM's real parties reach 6, "
+                         'while every dataset was generated at 3')
     a = ap.parse_args()
 
     specs = []
     for m in a.models:
-        path, _, kind = m.partition(':')
-        specs.append((os.path.basename(path),
-                      (kind or 'nnfixed', {'model': os.path.abspath(path)})))
+        # path[:kind[:k=v,k=v]] - the trailing options let a searching brain be
+        # given its budget without inventing a brain kind per configuration
+        path, _, rest = m.partition(':')
+        kind, _, opts = rest.partition(':')
+        kw = {'model': os.path.abspath(path)}
+        for item in filter(None, opts.split(',')):
+            k, _, v = item.partition('=')
+            kw[k] = int(v) if v.lstrip('-').isdigit() else v
+        label = os.path.basename(path) + (f' [{kind} {opts}]' if kind else '')
+        specs.append((label, (kind or 'nnfixed', kw)))
     if a.reference or not specs:
         specs += [('damage heuristic', ('damage', {})),
                   ('status heuristic', ('status', {}))]
 
     scope = 'boss battles only' if a.boss_only else 'every trainer'
+    import nn_features_lean as _NF
+    print(f'player team size {a.team_size}, f50 cap {_NF.FOE_ALIVE_CAP}')
     print(f'{a.runs} playthroughs, {scope}. Higher win / turns / faints '
           f'is better for the AI.\n')
-    report([(label, measure(spec, a.runs, a.seed, a.boss_only, procs=a.procs))
+    report([(label, measure(spec, a.runs, a.seed, a.boss_only,
+                            team_size=a.team_size, procs=a.procs))
             for label, spec in specs])
 
 
