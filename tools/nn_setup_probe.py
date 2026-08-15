@@ -56,6 +56,8 @@ from nn_gauntlet import is_town
 from nn_playthrough import LEVEL_MARGIN
 
 LONG = 60
+# consecutive stat moves by one Pokemon before we call it a lock rather than setup
+LOCK = 20
 
 
 def action_kind(side, other, act):
@@ -119,7 +121,8 @@ def probe(spec, runs, seed0=90000, player='status'):
     st = dict(bucket=collections.Counter(), kind=collections.Counter(),
               kind_long=collections.Counter(), lens=[],
               safe_off=0, safe_on=0, unsafe_off=0, unsafe_on=0,
-              win_off=0, win_on=0, awake_off=0, awake_on=0)
+              win_off=0, win_on=0, awake_off=0, awake_on=0,
+              runs=[], locks_live=0, locks_dead=0)
     for r in range(runs):
         seed = seed0 + r
         player_obj = RP.Player(starter='CHARMANDER')
@@ -147,6 +150,12 @@ def probe(spec, runs, seed0=90000, player='status'):
                 turns, kinds = 0, []
                 # per-Pokemon: did it boost, and did it later take a KO
                 boosted, converted = set(), set()
+                # Consecutive stat moves by the same Pokemon. A boost loop is
+                # invisible to every other number here - it reads as a healthy
+                # `stat` share and a long battle - which is how a Geodude that
+                # used Defense Curl 300 times in a row shipped twice. See
+                # AI_IMPROVEMENT_NOTES.md "The capped stat move lock".
+                stat_run = collections.defaultdict(int)
                 p_alive_before = len(P.alive())
                 kos = 0
                 while turns < BT.MAX_TURNS and E.alive() and P.alive():
@@ -169,7 +178,20 @@ def probe(spec, runs, seed0=90000, player='status'):
                     if is_setup_move(E, P, ea):
                         boosted.add(E.active)
 
-                    kinds.append(action_kind(E, P, ea))
+                    kind = action_kind(E, P, ea)
+                    kinds.append(kind)
+                    if kind == 'stat':
+                        stat_run[E.active] += 1
+                        if stat_run[E.active] == LOCK:
+                            # a lock with a usable move is a policy bug; a lock
+                            # with nothing live is the matchup's floor, and the
+                            # two need to be counted apart or the metric is noise
+                            live = any(not BT.dead_move(E.cur, P.cur, i)
+                                       for i in range(len(E.cur['moves'])))
+                            st['locks_live' if live else 'locks_dead'] += 1
+                    elif stat_run[E.active]:
+                        st['runs'].append(stat_run[E.active])
+                        stat_run[E.active] = 0
                     active_before = E.active
                     alive_before = len(P.alive())
                     alive = BT.step(E, P, ea, pa, rr)
@@ -184,6 +206,9 @@ def probe(spec, runs, seed0=90000, player='status'):
                     st['bucket']['both' if converted else 'setup'] += 1
                 else:
                     st['bucket']['attack' if kos else 'neither'] += 1
+                for v in stat_run.values():
+                    if v:
+                        st['runs'].append(v)
                 st['lens'].append(turns)
                 for k in kinds:
                     st['kind'][k] += 1
@@ -230,6 +255,14 @@ def report(tag, st):
           f'   ({st["win_on"] + st["win_off"]} chances, foe cannot act)')
     print(f'  setup | awake : {pct(st["awake_on"], st["awake_on"] + st["awake_off"])}'
           f'   ({st["awake_on"] + st["awake_off"]} chances)')
+    runs = sorted(st['runs'])
+    if runs:
+        long_runs = sum(1 for r in runs if r >= LOCK)
+        print(f'  boost runs   : median {runs[len(runs) // 2]}, '
+              f'90th pct {runs[int(len(runs) * 0.9)]}, max {runs[-1]}  '
+              f'({pct(long_runs, len(runs))} reached {LOCK}+)')
+    print(f'  locks        : {st["locks_live"]} with a live move (BUG), '
+          f'{st["locks_dead"]} with nothing live (matchup floor)')
     print(f'  stall (NOTHING): {pct(st["kind"]["NOTHING"], kt)}'
           f'   action mix:',
           {k: pct(v, kt) for k, v in st['kind'].most_common()})

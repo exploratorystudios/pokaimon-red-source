@@ -1778,3 +1778,41 @@ Win rate 36.5/35.9 unguarded against the previous 33.2/33.1.
 columns for accuracy/evasion moves. It remains unproven - see the previous
 section - and bundling it into this bump would have made the schema change
 impossible to attribute.
+
+### The lock metric, and what it still finds (2026-08-15)
+
+The Defense Curl lock reached players twice because **no committed tool could
+see it**. A 300-turn boost loop shows up in `nn_setup_probe` as a healthy `stat`
+share and a long battle - it reads like good setup behaviour. The only thing
+that caught it was someone playing the game.
+
+`nn_setup_probe.py` now tracks consecutive stat moves by one Pokemon and splits
+the result the only way that makes it actionable:
+
+    boost runs : median 1, 90th pct 6, max 300  (3% reached 20+)
+    locks      : 12 with a live move (BUG), 1 with nothing live (matchup floor)
+
+A lock **with a live move available** is a policy defect. A lock with nothing
+live is the matchup's floor and no policy escapes it. Reported as one number the
+metric would be noise; the split is the point.
+
+Run on all three, 340 battles:
+
+| | locks with a live move | runs reaching 20+ | median run |
+|---|---|---|---|
+| `nn60_c70` (previous shipped) | 24 | 13% | 3 |
+| **`nn60_setup` (shipped)** | **12** | **3%** | **1** |
+| the feature teacher itself | 25 | 6% | 1 |
+
+So locks are long-standing rather than new, this work roughly halved them, and
+**the student is now better than its own teacher** - the network's smoothing
+declines some of the loops the scoring stack walks into.
+
+**They are not gone, and the teacher is now the limiting factor.** Traced cases:
+a Kakuna using Harden at defence +6 on the turns it dies, and a Weedle walking
+String Shot down to -6 Speed. Neither is the pinned-column bug that
+`AIPolicyEffectPinned` fixes - the stages there are genuinely still moving - so
+this is `layer_setup`'s cap being approximate rather than a feature-space hole.
+`MAX_BANKED` counts stages banked, and a drop that is still legal still reads as
+progress. The fix is in the teacher, not the schema, and it should be measured
+against this metric rather than against win rate, which barely moves either way.
