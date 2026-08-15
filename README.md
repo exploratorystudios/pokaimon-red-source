@@ -26,8 +26,8 @@ This repository contains the complete source tree needed to build the project. I
 - `engine/battle/ai_policy.asm` contains the fixed-point inference engine.
 - `engine/battle/trainer_ai.asm` extracts live battle features and calls the learned policy.
 - `data/battle/ai_policy_weights.asm` contains the quantized weights currently compiled into the ROM.
-- `models/nn60_c70.npz` is the exact pretrained model that exported to the integrated assembly weights.
-- `tools/` contains the simulator, MCTS teacher, dataset pipeline, trainer, exporter, differential tests, and IPS generator.
+- `models/nn60_setup.npz` is the exact pretrained model that exported to the integrated assembly weights. `models/nn60_c70.npz` is the previous one, kept because it remains stronger on raw win rate; see `models/README.md` for the measured trade.
+- `tools/` contains the simulator, the MCTS and heuristic teachers, dataset pipeline, trainer, exporter, differential tests, and IPS generator.
 - `run_all.py` is the canonical training pipeline entry point.
 - `REMOTE_TRAINING.md` explains dataset generation, training, validation, and integration.
 - `AI_IMPROVEMENT_NOTES.md` records the experiments and engineering decisions behind the trainer AI.
@@ -63,12 +63,12 @@ The base ROM and generated patch are ignored by Git. Do not commit or distribute
 
 ## Using the integrated pretrained model
 
-The repository already builds with the deployed weights in `data/battle/ai_policy_weights.asm`. The matching pretrained archive is `models/nn60_c70.npz`.
+The repository already builds with the deployed weights in `data/battle/ai_policy_weights.asm`. The matching pretrained archive is `models/nn60_setup.npz`.
 
 To validate, export, rebuild, run the ROM differential checks, and create an IPS patch in one operation, install the optional Python dependencies, provide the clean base ROM, and run
 
 ```sh
-python3 tools/integrate_model.py models/nn60_c70.npz
+python3 tools/integrate_model.py models/nn60_setup.npz
 ```
 
 The integration command refuses to create a patch if the model contract is wrong, fixed-point ROM inference disagrees with the host implementation, status feature semantics disagree, or the supplied base ROM is not the expected vanilla release.
@@ -98,13 +98,16 @@ Generated `.npz` datasets, experimental models, logs, results, ROMs, patches, sa
 The project includes tests which compare the host implementation against routines running inside the compiled ROM. Important entry points include
 
 ```sh
-python3 tools/nn_policy_difftest.py 200 pokered.gbc models/nn60_c70.npz
+python3 tools/nn_policy_difftest.py 200 pokered.gbc models/nn60_setup.npz
 python3 tools/nn_status_difftest.py
 python3 tools/nn_stage_difftest.py
-python3 tools/nn_sleep_probe.py 30 models/nn60_c70.npz
+python3 tools/nn_sleep_probe.py 30 models/nn60_setup.npz
+python3 tools/nn_guard_difftest.py 300
 ```
 
-The PyBoy-based tests require a compiled ROM. Some integration checks also require the clean base ROM.
+The PyBoy-based tests require a compiled ROM. Some integration checks also require the clean base ROM. `models/nn60_bench.npz` holds the feature vectors the differential tests draw their cases from and is committed so these commands work from a fresh clone.
+
+Name the model that is actually compiled into the ROM. `nn_policy_difftest.py` compares ROM inference against the host implementation of the archive you pass it, so pointing it at a different model reports a disagreement that is really just a mismatch.
 
 ## Credits
 
