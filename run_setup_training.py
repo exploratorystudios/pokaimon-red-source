@@ -48,6 +48,15 @@ def main():
     ap.add_argument('--out', default=os.path.join(ROOT, 'out_setup'))
     ap.add_argument('--skip-data', action='store_true')
     ap.add_argument('--probe-runs', type=int, default=2)
+    ap.add_argument('--balance', action='store_true',
+                    help='inverse-frequency weighting on the class of action '
+                         'the teacher chose')
+    ap.add_argument('--balance-alpha', type=float, default=0.5)
+    ap.add_argument('--soft', action='store_true',
+                    help="train on the teacher's score margins rather than a "
+                         'one-hot on its choice')
+    ap.add_argument('--temp', type=float, default=0.5,
+                    help='temperature on the teacher margins when --soft')
     ap.add_argument('--eval-seeds', type=int, default=8,
                     help='battle seeds for the win-rate gate. The setup probe '
                          'is a diagnostic; win rate over the 391 real matchups '
@@ -66,13 +75,21 @@ def main():
     results = os.path.join(a.out, 'results.json')
 
     if not a.skip_data:
-        run(os.path.join(TOOLS, 'nn_setup_dataset.py'), '--battles', a.battles,
-            '--teacher', a.teacher, '--procs', a.procs, '--out', raw)
+        gen = [os.path.join(TOOLS, 'nn_setup_dataset.py'), '--battles',
+               a.battles, '--teacher', a.teacher, '--procs', a.procs,
+               '--out', raw]
+        if a.soft:
+            gen.append('--soft')
+        run(*gen)
     run(os.path.join(TOOLS, 'nn_annotate.py'), raw, clean)
     run(os.path.join(TOOLS, 'nn_ko_relabel.py'), clean, train, bench,
         '--repeat', '1')
-    run(os.path.join(TOOLS, 'nn_train_ce.py'), train, model,
-        '--hidden', C.NHIDDEN, '--epochs', a.epochs, '--onehot')
+    tr = [os.path.join(TOOLS, 'nn_train_ce.py'), train, model,
+          '--hidden', C.NHIDDEN, '--epochs', a.epochs]
+    tr += ['--temp', a.temp] if a.soft else ['--onehot']
+    if a.balance:
+        tr += ['--balance', '--balance-alpha', a.balance_alpha]
+    run(*tr)
 
     import numpy as np
     C.validate_model(np.load(model), model)

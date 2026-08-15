@@ -37,24 +37,31 @@ import nn_trainer_pipeline as TP
 _W = {}
 
 
-def _init(teacher, boss_only, min_level, switch_mask=True):
+def _init(teacher, boss_only, min_level, switch_mask=True, soft=False):
     import gen1_battle as BT
     BT.load(os.path.join(ROOT, 'pokered.gbc'))
     import ai_full_eval as FE
     import nn_features_lean as NF
     import parallel_eval as PE
     _W.update(BT=BT, FE=FE, NF=NF, PE=PE, teacher=teacher,
-              switch_mask=switch_mask,
+              switch_mask=switch_mask, soft=soft,
               pairs=TP.matchups(boss_only=boss_only, min_level=min_level))
 
 
 class HeuristicRecorder:
     """Wraps any heuristic brain and records (features, one-hot, mask)."""
 
-    def __init__(self, brain, NF, BT, X, Y, M, switch_mask=True):
+    def __init__(self, brain, NF, BT, X, Y, M, switch_mask=True, soft=False):
         self.brain, self.NF, self.BT = brain, NF, BT
         self.X, self.Y, self.M = X, Y, M
         self.switch_mask = switch_mask
+        # `soft` records how much the teacher preferred its choice, not merely
+        # which one it made. A one-hot label throws away every margin the
+        # scoring stack computed, and that loss is measurable: the student took
+        # Sing on 72% of the turns it could land against its teacher's 90%,
+        # on a decision whose every input is already a feature column. See
+        # AI_IMPROVEMENT_NOTES.md "Why Sing looks rare in play".
+        self.soft = soft and hasattr(brain, 'score_features')
 
     def choose(self, side, other, rng):
         act = self.brain.choose(side, other, rng)
@@ -80,7 +87,19 @@ class HeuristicRecorder:
             # the teacher picked something the mask calls dead. That is a bug in
             # the teacher, not a label - drop the row rather than teach it.
             return act
-        y[chosen] = 1.0
+        if self.soft:
+            # exp(-(score - best)) turns the additive scores into positive
+            # preference weights whose ratios are the score gaps. nn_train_ce
+            # then raises them to 1/temp, so --temp is a temperature on the
+            # teacher's own margins and --onehot remains the degenerate case.
+            import math
+            sc = self.brain.score_features(feats)
+            best_s = min(sc[i] for i in range(len(sc)) if m[i] > 0)
+            for i in range(len(sc)):
+                if m[i] > 0:
+                    y[i] = math.exp(-(sc[i] - best_s))
+        else:
+            y[chosen] = 1.0
         if m.sum() >= 2:
             self.X.append(feats)
             self.Y.append(y)
@@ -93,7 +112,7 @@ def _battle(seed):
     label, eteam, pteam = _W['pairs'][seed % len(_W['pairs'])]
     X, Y, M = [], [], []
     rec = HeuristicRecorder(PE._build((_W['teacher'], {})), NF, BT, X, Y, M,
-                            switch_mask=_W['switch_mask'])
+                            switch_mask=_W['switch_mask'], soft=_W['soft'])
     # the same three opponents dataset generation has always used, so the states
     # visited stay comparable with the MCTS-sourced datasets
     opp = [FE.DamageBrain(), FE.StatusBrain(), FE.StageBrain()][seed % 3]
@@ -103,7 +122,7 @@ def _battle(seed):
 
 
 def generate(battles, procs, out, teacher='setup', boss_only=False,
-             min_level=1, switch_mask=True):
+             min_level=1, switch_mask=True, soft=False):
     seeds = [700_000 + i for i in range(battles)]
     print(f'{battles} battles over the real roster, teacher={teacher}, '
           f'{procs} processes', flush=True)
@@ -111,7 +130,8 @@ def generate(battles, procs, out, teacher='setup', boss_only=False,
     X, Y, M = [], [], []
     done = 0
     with Pool(procs, initializer=_init,
-              initargs=(teacher, boss_only, min_level, switch_mask)) as pool:
+              initargs=(teacher, boss_only, min_level, switch_mask,
+                        soft)) as pool:
         for x, y, m in pool.imap_unordered(_battle, seeds, chunksize=1):
             if len(x):
                 X.append(x); Y.append(y); M.append(m)
@@ -143,13 +163,17 @@ def main():
                          'served moves-only (parallel_eval moves_only=True); '
                          'serving an argmax over untrained logits is the bug '
                          'this flag exists to measure, not a configuration.')
+    ap.add_argument('--soft', action='store_true',
+                    help="record the teacher's score margins as a distribution "
+                         'rather than a one-hot on its choice. Requires a '
+                         'teacher exposing score_features().')
     ap.add_argument('--min-level', type=int, default=1)
     ap.add_argument('--out', default=os.path.join(ROOT, 'out_setup', 'raw.npz'))
     a = ap.parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     generate(a.battles, a.procs, a.out, teacher=a.teacher,
              boss_only=a.boss_only, min_level=a.min_level,
-             switch_mask=not a.no_switch_mask)
+             switch_mask=not a.no_switch_mask, soft=a.soft)
 
 
 if __name__ == '__main__':

@@ -1519,3 +1519,104 @@ Rollback: `cp data/battle/ai_policy_weights.asm.bak-nn60 data/battle/ai_policy_w
 then `touch main.asm && make pokered.gbc`. Note `make` does not track the
 INCLUDEd weights file as a prerequisite, so a weights-only change leaves
 `pokered.gbc` "up to date" and silently unrebuilt - touch `main.asm`.
+
+### Why Sing looks rare in play, and why that is mostly correct (2026-08-15)
+
+Reported from actual play: the early Jigglypuff and Clefairy still rarely Sing,
+and most trainers just attack. Measured rather than assumed, and the headline
+number depends entirely on the denominator.
+
+Counting every turn the user *sees* a Sing-carrier act against an unstatused
+foe, the shipped model Sings 12% of the time, which looks like the old problem.
+Restricting to turns where **Sing can actually land** it is a different story:
+
+| brain | Sing taken, of turns it could land | excluding turns a KO was on |
+|---|---|---|
+| `nn60_c70` (previous) | 34% | 47% |
+| **`nn60_setup` (shipped)** | **72%** | **73%** |
+| feature teacher | 90% | 93% |
+
+The gap between the two denominators is the whole answer, and it is three
+separate facts:
+
+  - **Sing is Normal-type, so it is type-immune against Ghosts.** `landing_chance`
+    correctly returns 0 for Sing and Lovely Kiss against Gastly/Haunter/Gengar,
+    while Sleep Powder (Grass) and Hypnosis (Psychic) land fine. Against a
+    Gastly a Clefairy carrying Pound/Growl/Sing/Doubleslap has exactly one live
+    move - Growl - and the AI takes it. That is correct play being mistaken for
+    passivity.
+  - **Sing is 55% accurate.** Roughly half the Sings the player watches fail, so
+    the felt rate is about half the chosen rate even before the above.
+  - **Almost nothing carries it.** 11 of 994 trainer Pokemon have Sing; 94
+    (9.5%) carry any sleep move at all (Hypnosis 43, Sleep Powder 36, Sing 11,
+    Spore 4).
+
+And on "most Pokemon just attack": **28.2% of trainer Pokemon have no status and
+no stat move in their moveset**, so for well over a quarter of the roster
+attacking is the only legal non-dead option. 61.4% carry some stat move, which
+is where the setup behaviour actually shows up - and §"A setup teacher" already
+recorded that those are overwhelmingly Leer/Tail Whip/Growl rather than Swords
+Dance.
+
+One real gap, worth logging as the next thing to close: the student takes Sing
+72% where its teacher takes it 90%. An 18-point distillation loss on a decision
+the features fully describe (status chance, foe status bits, foe HP are all
+columns) is not a hidden-variable problem - it is the one-hot label ceiling
+again, and it is the honest remaining defect here rather than anything about
+Sing itself.
+
+### Closing the Sing gap: it was class imbalance, not the label format (2026-08-15)
+
+The student took Sing on 72% of the turns it could land against its teacher's
+90%. Two candidate causes, and the obvious one was wrong.
+
+**Soft labels made it worse.** The teacher is a scoring stack and the recorder
+kept only its argmax, so recording `exp(-(score - best))` as a distribution
+looked like the fix - it carries "Sing beat Pound by two points" instead of just
+"Sing". Measured at temp 0.5 it took Sing **56%**, down from 72%. This is the
+lesson `nn_train_ce.py`'s own docstring already records for MCTS visit shares:
+a distribution target rewards predicting the average histogram rather than
+committing to an action. The `--soft` path is kept in `nn_setup_dataset.py`
+because it is the natural thing for the next person to try, and now it has a
+number attached.
+
+**The real cause is how rare the decision is.** Training rows by the class of
+action the teacher chose: damage 53.2%, stat 25.5%, dead 14.0%, **status 5.3%**,
+heal 2.0%. Average cross-entropy is minimised by getting the common case right
+and conceding the rare one. How often a status decision arises is a fact about
+the roster - 11 of 994 trainer Pokemon carry Sing - not about the policy, so
+correcting for it is a sampling fix rather than a thumb on the scale.
+
+`nn_train_ce.py --balance` weights rows by inverse class frequency to the power
+alpha. It is a **very** sensitive dial:
+
+| labels | Sing when it could land | win rate (guarded) |
+|---|---|---|
+| soft, temp 0.5 | 56% | 33.5 / 33.0 (unguarded) |
+| one-hot (shipped) | 72% | 37.5 / 36.7 |
+| **one-hot + balance a=0.10** | **83%** | **37.1 / 36.3** |
+| one-hot + balance a=0.25 | 98% | 32.5 / 32.0 (unguarded) |
+| one-hot + balance a=0.5 | 100% | 31.4 / 31.4 (unguarded) |
+| teacher | 90% | - |
+
+Anything above alpha 0.1 saturates: the student stops discriminating and Sings
+whenever it can, overshooting the teacher, because the teacher's 90% comes from
+nuance the student cannot reproduce (`layer_accuracy` docks Sing for its 55%
+accuracy, and `cash`/`kill` outrank it sometimes). **Overshooting costs real
+win rate** - a=0.5 gives up 6 points against a=0.10.
+
+At alpha 0.10 the rest of the behaviour is unchanged and one thing improves a
+lot (680 battles, guarded):
+
+| | shipped | a=0.10 |
+|---|---|---|
+| Sing when it could land | 72% | **83%** |
+| setup taken in a free sleep window | 35% | **69%** |
+| both / converted | 13% / 21% | 13% / 21% |
+| NOTHING | 8% | 8% |
+| battles over 60 turns | 19% | 21% |
+| win rate vs damage / status | 37.5 / 36.7 | 37.1 / 36.3 |
+
+The win-rate difference is 0.4 points against a +-0.6 interval, so this closes
+11 of the 18 points and doubles sleep-window usage for no measurable cost. Not
+integrated; `out_bal10/nn_model.npz`.

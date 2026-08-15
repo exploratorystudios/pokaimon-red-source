@@ -14,7 +14,13 @@ shares, lower values concentrate mass on the search's preferred action, and
 The softmax is masked to legal actions, so illegal moves neither receive
 gradient nor compete in the normalisation.
 
+`--balance` additionally weights rows by the inverse frequency of the *kind* of
+action the teacher chose, because how often a status or setup decision arises is
+a fact about the roster rather than about the policy, and average cross-entropy
+otherwise concedes the rare classes.
+
 Usage: python nn_train_ce.py data.npz out.npz [--hidden 40] [--temp 0.5] [--onehot]
+                             [--balance [--balance-alpha 0.5]]
 """
 import os
 import sys
@@ -47,6 +53,49 @@ def row_weights(Y, M, floor=0.15):
         v = np.sort(y[m > 0])
         if len(v) > 1:
             w[i] = floor + (1.0 - floor) * min(1.0, (v[-1] - v[-2]) / 0.3)
+    return w / w.mean()
+
+
+def action_class(x, i):
+    """What kind of action slot `i` is, read off the feature columns."""
+    if i >= 4:
+        return 'switch'
+    b = i * 10
+    if x[b + 0] > 0:
+        return 'damage'
+    if x[b + 5] > 0:
+        return 'heal'
+    if x[b + 6] > 0:
+        return 'status'
+    if x[b + 7] > 0 or x[b + 8] > 0 or x[b + 9] > 0:
+        return 'stat'
+    return 'dead'
+
+
+def class_weights(X, Y, M, alpha=0.5):
+    """Correct for how rare each kind of decision is in the data.
+
+    The roster, not the teacher, decides how often a status decision comes up:
+    11 of 994 trainer Pokemon carry Sing, and status choices are 5.3% of rows
+    against damage's 53%. Average cross-entropy is therefore minimised by
+    getting the common case right and conceding the rare one, which is exactly
+    what the measurement showed - the student took Sing on 72% of the turns it
+    could land where its teacher took 90%.
+
+    This is a sampling correction, not a thumb on the scale: it does not say a
+    status move is better than an attack, only that a status decision should
+    count as much per decision as an attack does. Weighting by inverse
+    frequency to the power alpha (0.5 = sqrt, the conservative default) rather
+    than fully, because full inverse frequency hands a 20x multiplier to a
+    class with a few hundred examples and overfits it.
+    """
+    import collections
+    import numpy as np
+    lab = Y.argmax(1)
+    cls = [action_class(X[i], int(lab[i])) for i in range(len(X))]
+    freq = collections.Counter(cls)
+    n = len(cls)
+    w = np.array([(n / (len(freq) * freq[c])) ** alpha for c in cls], np.float32)
     return w / w.mean()
 
 
@@ -95,6 +144,9 @@ def main():
     X, T, M = load(ds, temp, onehot)
     Yraw_all = np.load(ds)['Y']
     W = row_weights(Yraw_all, M) if '--no-weight' not in sys.argv else np.ones(len(X), np.float32)
+    if '--balance' in sys.argv:
+        W = W * class_weights(X, Yraw_all, M, alpha=arg('--balance-alpha', 0.5))
+        W = W / W.mean()
     # The init/shuffle seed is worth a CLI flag because it is worth *sweeping*:
     # holding data and recipe fixed and changing only this moved full-battle win
     # rate from 26.4% to 38.4% across three seeds. Any comparison of two recipes
