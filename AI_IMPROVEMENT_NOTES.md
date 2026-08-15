@@ -1620,3 +1620,161 @@ lot (680 battles, guarded):
 The win-rate difference is 0.4 points against a +-0.6 interval, so this closes
 11 of the 18 points and doubles sleep-window usage for no measurable cost. Not
 integrated; `out_bal10/nn_model.npz`.
+
+### The capped stat move lock: Geodude curls forever (2026-08-15)
+
+Reported from play: early Geodude, Brock's included, only ever uses Defense
+Curl. Reproduced immediately - against a level-12 starter the teacher scored
+`TACKLE=20  DEFENSE_CURL=18` on **every** turn while the defence stage climbed
+to +5. Two separate defects, neither of them a data-volume problem.
+
+**1. `FeatureTeacher.layer_setup` capped only offensive boosts.** The cap and
+diminishing-returns tests keyed on `OFF_UP` (self Attack/Special) and
+`FOE_DOWN`. Defense Curl is `OTHER_UP`, so it received the full HP-ladder
+encouragement every turn with no cap, and never triggered `layer_cash` because
+"banked" counted Attack/Special stages only. A purely defensive boost needs the
+cap *more* than an offensive one, not less: it does not shorten the fight at
+all, so nothing downstream ever makes it stop. Fixed by counting `banked_any`
+across all four visible stage columns, in both `layer_setup` and `layer_cash`.
+Geodude now curls once and attacks. Rock-type stints where the Pokemon never
+attacked: **13% -> 4%**, and win rate went 33.2/33.1 to 36.5/35.4 unguarded.
+
+**2. The guard cannot see a pinned stage, so the lock was unbreakable.**
+Residual case: `Hiker#12`'s Geodude (Tackle / Defense Curl / **Rock Throw**)
+against a Gastly. Tackle is immune, but Rock Throw is neutral and usable - and
+the model curled for 300 turns at defence **+6**, where Defense Curl does
+literally nothing. The reason is that `nn_features_lean` sets `other_up` from
+the move's effect alone:
+
+    DEFENSE_CURL at def +0: OTHER_UP=0.500  guard live=True   dead_move=False
+    DEFENSE_CURL at def +6: OTHER_UP=0.500  guard live=True   dead_move=True
+
+The columns are **identical** at +6, so `AIPolicyGuardArm` reads the move as
+live forever while `gen1_battle.dead_move` correctly calls it dead. This
+directly qualifies §"The ROM-side dead-move guard", which concluded the weaker
+feature guard was the better one because it won on average win rate. On average
+it does. It also admits a hard lock the state-based guard does not, and in a
+real cartridge there is no 300-turn cap - that battle never ends.
+
+Prototype fix, `nn_features_lean.PIN_AWARE` (env `NN_PIN_AWARE=1`, **off by
+default**): zero a stat-effect column once its stage is pinned. The columns then
+agree with `dead_move`, and the policy can finally see that a capped boost is
+worthless - which is the property §"Feature design" wanted from stage features
+in the first place and did not get. Measured, it bounds the lock **for every
+model, including the already-shipped one**, because it is the guard that
+changes:
+
+| | longest stat streak | never attacked |
+|---|---|---|
+| shipped, current ROM | **300** | 13% |
+| teacher fix only | **300** | 4% |
+| with `NN_PIN_AWARE=1` (any model) | **6** | 1% |
+
+Win rate with both fixes: 37.0/36.1 unguarded, against the shipped 33.2/33.1.
+
+**Not shipped.** It changes what the columns *mean*, so it needs a `SCHEMA`
+bump, the matching change to `AIPolicyEffectFeatures` in
+`engine/battle/trainer_ai.asm`, a retrain, and a fresh `nn_policy_difftest`.
+The teacher fix in `ai_feature_teacher.py` is independent and ready.
+
+Answering the three hypotheses this came in with: **more training data would not
+have helped** - the teacher's labels said Defense Curl on every turn, so more of
+them teach the loop harder. **Splitting setup and attacking data into separate
+phases would not have helped either**, for the same reason. The student was
+faithfully reproducing a teacher that was wrong, on top of a guard that could
+not see the move had stopped working.
+
+### How many boosts before it attacks? (2026-08-15)
+
+Asked before bumping the schema: does the pin fix just turn "boost forever" into
+"always boost exactly six times"? It does not, and asking exposed that the
+earlier "max 6" figure was measured on rock types only and did not generalise.
+
+Consecutive stat-move runs, `out_pin` model, 120 real matchups, all Pokemon:
+
+| run length | share |
+|---|---|
+| 1 | 52.6% |
+| 2 | 20.2% |
+| 3 | 10.9% |
+| 4 | 4.8% |
+| 5 | 1.3% |
+| **6 (the cap)** | **2.9%** |
+| 7-12 | 2.5% |
+| **300** | **4.8%** |
+
+**Typical behaviour is one or two boosts and then an attack**, which is what the
+teacher's ladder plus `MAX_BANKED` describes. The cap only fires on 2.9% of
+runs, so it is a backstop rather than the operating point.
+
+**The 4.8% at 300 turns is not a policy failure.** All 15 such positions have
+`BT.dead_move` true for *every* move the AI holds - Sandshrew and Pidgeotto,
+carrying only Normal and Flying moves, against Gastly and Haunter. There is no
+action that accomplishes anything, so no policy escapes; the guard correctly
+disables itself and the argmax repeats. In 9 of 15 the player can still damage
+the AI, so a real battle ends normally and the 300 turns are an artifact of the
+scripted opponent being passive. The other 6 are true mutual stalemates that
+exist in vanilla Red.
+
+So the floor here is a property of the matchup table, not of the AI, and no
+further tuning reaches below it.
+
+**One change was split back out as unproven.** `nn_features_lean.BLIND_STATS`
+(env `NN_BLIND_STATS`, default off) reports no stat effect for moves touching
+only accuracy or evasion, on the reasoning that neither has a stage column, so
+Sand-Attack and Minimize leave the feature vector *identically* unchanged and a
+deterministic policy on unchanged inputs is at a fixed point. Sound in
+principle, but every position where it changed the classification turned out to
+be one where the AI had no live move anyway, so it moved **no measured
+behaviour**. It is kept behind its own flag rather than bundled into the
+`PIN_AWARE` schema bump: shipping an unproven semantics change alongside a
+proven one is how the next person inherits a mystery.
+
+### rom60_v3: pinned stat columns, shipped (2026-08-15)
+
+`SCHEMA` bumped `rom60_v2` -> `rom60_v3`. A stat-effect column (6..9 of each
+move block) now reads **zero once its stage is pinned**, so the columns describe
+what a move would accomplish rather than what it does in the abstract.
+`AIPolicyEffectPinned` in `engine/battle/ai_policy.asm` mirrors
+`nn_features_lean`. Side effects are excluded on both sides: they ride on
+damaging moves that stay live on the damage column anyway, so a pinned side
+effect can never drive a lock, and skipping them keeps the two implementations
+in step for much less assembly.
+
+The ROM derives the stat index arithmetically - the effect constants run attack,
+defence, speed, special, accuracy, evasion, exactly the stat-mod byte order - so
+`tools/nn_pinned_difftest.py` drives all four effect ranges against every stat
+and every stage on both sides: **122/122 exact**. That is the kind of code that
+is wrong by one for a single stat and right for the other five, which no
+aggregate battle metric would ever localise.
+
+Shipped together with the `ai_feature_teacher` fix that caps *any* self-boost by
+`banked_any` rather than offensive boosts alone.
+
+Built `pokered.gbc` sha1 `8e5a371d3b8311ffabe559a25e98249d59162276`.
+Difftests on the built ROM: policy 200/200 exact and argmax, guard 300/300,
+pinned 122/122, status 12/12.
+
+Consecutive stat-move runs, shipped model, 120 matchups:
+
+| run length | before | after |
+|---|---|---|
+| 1 | 52.6% | 44.5% |
+| 2 | 20.2% | 22.7% |
+| 3 | 10.9% | 10.1% |
+| 6 (the cap) | 2.9% | 7.4% |
+| **300** | **4.8%** | **2.5%** |
+
+Typical behaviour remains one or two boosts and then an attack. The residual
+2.5% is the floor established in §"How many boosts before it attacks": **all 9
+are positions where `dead_move` is true for every move the AI holds** - Machop
+against Gastly, every Fighting and Normal move immune - and in all 9 the player
+can still damage the AI, so a real battle ends normally. Down from 6 true mutual
+stalemates to **zero**.
+
+Win rate 36.5/35.9 unguarded against the previous 33.2/33.1.
+
+**Not shipped, deliberately:** `NN_BLIND_STATS`, which would also zero the
+columns for accuracy/evasion moves. It remains unproven - see the previous
+section - and bundling it into this bump would have made the schema change
+impossible to attribute.

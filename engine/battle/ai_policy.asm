@@ -784,6 +784,10 @@ AIPolicyEffectFeatures:
 .offOne
 	ld b, 32
 .storeOff
+	call AIPolicyEffectPinned
+	jr nc, .offLive
+	ld b, 0                          ; pinned: it does nothing
+.offLive
 	ld a, b
 	ld [hli], a
 
@@ -813,6 +817,10 @@ AIPolicyEffectFeatures:
 .otherOne
 	ld b, 32
 .storeOther
+	call AIPolicyEffectPinned
+	jr nc, .otherLive
+	ld b, 0                          ; pinned: it does nothing
+.otherLive
 	ld a, b
 	ld [hli], a
 
@@ -842,8 +850,82 @@ AIPolicyEffectFeatures:
 .downOne
 	ld b, 32
 .storeDown
+	call AIPolicyEffectPinned
+	jr nc, .downLive
+	ld b, 0                          ; pinned: it does nothing
+.downLive
 	ld a, b
 	ld [hl], a
+	ret
+
+; Carry set when the stat stage this move would move is already pinned, so the
+; move provably cannot change anything.
+;
+; Without this the stat-effect columns report a move's *effect* rather than what
+; it would accomplish, and the two are different exactly when it matters: a
+; Defense Curl at +6 produced byte-identical features to one at +0, so
+; AIPolicyGuardArm read it as live forever and the policy locked on it. Measured
+; as a Geodude that curled 300 turns at defence +6 while holding a usable Rock
+; Throw, and on a cartridge there is no turn cap.
+;
+; The effect constants run attack, defence, speed, special, accuracy, evasion,
+; which is exactly the order of the stat-mod bytes, so the stat index is just
+; the effect minus the base of its range. Mods are 1..13 with 7 neutral.
+;
+; Side effects (the 1/3-chance drops riding on damaging moves) are deliberately
+; not checked: those moves stay live on their damage column regardless, so a
+; pinned side effect can never drive a lock, and nn_features_lean skips them
+; too. Preserves hl, bc and de.
+AIPolicyEffectPinned:
+	push hl
+	push de
+	push bc
+	ld a, [wEnemyMoveEffect]
+	ld hl, wEnemyMonStatMods           ; self boosts pin at the top
+	ld d, MAX_STAT_LEVEL
+	ld e, ATTACK_UP1_EFFECT
+	cp ATTACK_UP1_EFFECT
+	jr c, .notUpOne
+	cp EVASION_UP1_EFFECT + 1
+	jr c, .haveStat
+.notUpOne
+	ld e, ATTACK_UP2_EFFECT
+	cp ATTACK_UP2_EFFECT
+	jr c, .notUpTwo
+	cp EVASION_UP2_EFFECT + 1
+	jr c, .haveStat
+.notUpTwo
+	ld hl, wPlayerMonStatMods          ; drops pin at the bottom, on the target
+	ld d, 1
+	ld e, ATTACK_DOWN1_EFFECT
+	cp ATTACK_DOWN1_EFFECT
+	jr c, .notPinned
+	cp EVASION_DOWN1_EFFECT + 1
+	jr c, .haveStat
+	ld e, ATTACK_DOWN2_EFFECT
+	cp ATTACK_DOWN2_EFFECT
+	jr c, .notPinned
+	cp EVASION_DOWN2_EFFECT + 1
+	jr nc, .notPinned
+.haveStat
+	sub e                              ; stat index 0..5
+	ld c, a
+	ld b, 0
+	add hl, bc
+	ld a, [hl]
+	cp d
+	jr z, .pinned
+.notPinned
+	pop bc
+	pop de
+	pop hl
+	and a                              ; clear carry
+	ret
+.pinned
+	pop bc
+	pop de
+	pop hl
+	scf
 	ret
 
 AIPolicyFeaturePtrForEffect:

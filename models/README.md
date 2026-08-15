@@ -22,6 +22,7 @@ close in either direction:
 |---|---|---|
 | boosted and converted it into a KO | 2% | **13%** |
 | setup taken in a free sleep window | 12% | **69%** |
+| longest run of consecutive stat moves | - | capped, see notes |
 | Sing taken when it could land | 34% | **83%** |
 | battles over 60 turns | 23% | **21%** |
 | win rate vs damage / status | **45.9% / 45.4%** | 37.1% / 36.3% |
@@ -29,7 +30,7 @@ close in either direction:
 
 `nn60_solver.npz` is the exact-solver-taught model and is not integrated.
 
-All three use the `rom60_v2` contract and a `60 -> 40 -> 6` topology. The
+`nn60_setup.npz` uses the `rom60_v3` contract; the other two are `rom60_v2` and will fail `validate_dataset` against current tooling, which is the intended loud failure. All use and a `60 -> 40 -> 6` topology. The
 archives contain both quantized tensors for deployment and floating-point
 tensors for exact warm starts during fine-tuning.
 

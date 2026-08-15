@@ -27,6 +27,22 @@ import gen1_damage as G
 import gen1_stages as SG
 import gen1_status as ST
 
+# Zero a stat-effect column once its stage is pinned. Off by default: turning
+# it on is a change to what the columns *mean*, so it needs a SCHEMA bump, the
+# matching change to AIPolicyEffectFeatures in engine/battle/trainer_ai.asm,
+# and a retrain. See AI_IMPROVEMENT_NOTES.md "The capped stat move lock".
+# rom60_v3: a stat-effect column reads zero once its stage is pinned, so the
+# columns report what a move would *accomplish* rather than what it does in the
+# abstract. Mirrored by AIPolicyEffectPinned in engine/battle/ai_policy.asm.
+PIN_AWARE = os.environ.get('NN_PIN_AWARE', '1') == '1'
+
+# Separately: report no stat effect for moves that only touch accuracy or
+# evasion, neither of which has a stage column. UNPROVEN - every position where
+# it changed the classification turned out to be one where the AI had no live
+# move at all, so it moved no measured behaviour. Kept separate from PIN_AWARE
+# so an unproven change is not bundled into a schema bump with a proven one.
+BLIND_STATS = os.environ.get('NN_BLIND_STATS') == '1'
+
 NMOVES = 4
 MAX_SWITCH = 2
 # Feature 50 is the *opponent's* living count over three. Every dataset ever
@@ -104,6 +120,39 @@ def extract(side, other):
         # and no amount of capacity could recover them.
         eff = SG.stat_effect(rec)
         off_up = other_up = foe_down = 0.0
+        # Side effects are skipped: those ride on damaging moves, which stay
+        # live on their damage column regardless, so a pinned side effect can
+        # never drive a lock. The ROM's AIPolicyEffectPinned skips them too, and
+        # keeping the two in step matters more than the extra fidelity.
+        if eff is not None and PIN_AWARE and not eff[3]:
+            # A boost whose stage is already pinned at +-6 does nothing, and
+            # with the columns held constant nothing downstream can tell. The
+            # ROM guard reads these columns, so a capped Defense Curl reads
+            # live forever and the policy can lock on it - measured as a
+            # 300-turn Geodude that curled at defence +6 and never attacked
+            # while holding a usable Rock Throw. Zeroing the column here makes
+            # the guard agree with gen1_battle.dead_move and lets the policy
+            # see that the move has become worthless.
+            _stat, _delta, _self, _side = eff
+            _tgt = me if _self else foe
+            _cur = _tgt.get('stages', {}).get(_stat, 0)
+            if (_delta > 0 and _cur >= 6) or (_delta < 0 and _cur <= -6):
+                eff = None
+            elif BLIND_STATS and _stat in (SG.ACCURACY, SG.EVASION):
+                # Accuracy and evasion have no stage column on either side, so
+                # a move that only touches them leaves the feature vector
+                # *identically* unchanged. A deterministic policy on unchanged
+                # inputs repeats forever, and that is not a tuning problem: it
+                # is a fixed point. Sand-Attack was the single largest cause of
+                # 300-turn stat runs that survived the pin fix. Reporting no
+                # stat effect makes the move read dead, so the guard masks it
+                # and it is only ever chosen when nothing else is live.
+                #
+                # The cost is that the AI will not use Sand-Attack, Smokescreen,
+                # Minimize or Double Team on purpose. It could not reason about
+                # them anyway - nothing downstream can see the result - so
+                # declining is strictly better than looping on them.
+                eff = None
         if eff is not None:
             stat, delta, on_self, is_side = eff
             mag = min(1.0, abs(delta) / 2.0) * (0.4 if is_side else 1.0)

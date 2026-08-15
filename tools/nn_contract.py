@@ -29,7 +29,7 @@ FORMAT_VERSION = 1
 #             encoding mapped every stat *drop* to the same value as neutral and
 #             the shipped model could not see Screech or Leer at all. v1 data
 #             converts exactly: new = (old + 1) / 2.
-SCHEMA = 'rom60_v2'
+SCHEMA = 'rom60_v3'
 # Which training pool the data was drawn from. Not a feature-format change, so
 # it does not gate loading - but a dataset only means something relative to its
 # pool, and `sample_team_pairs` draws the benchmark from the same list, so

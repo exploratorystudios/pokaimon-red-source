@@ -189,6 +189,13 @@ class FeatureTeacher:
         my_off = max(x[MY_STAGES[0]], x[MY_STAGES[2]])   # attack, special
         my_off_min = min(x[MY_STAGES[0]], x[MY_STAGES[2]])
         foe_low = min(x[j] for j in FOE_STAGES)
+        # Every stage we have already raised, across all four visible columns.
+        # Keying the cap on OFF_UP alone let a purely defensive boost run
+        # forever: Brock's Geodude has Tackle and Defense Curl, Defense Curl
+        # scored 18 against Tackle's 20 on every turn, and it curled to +5 and
+        # beyond without ever attacking. `banked_any` is what stops that.
+        banked_any = sum(max(0, int(round((x[j] - NEUTRAL) / STEP)))
+                         for j in MY_STAGES)
 
         for i in range(NMOVES):
             if not self.present(x, i) or not self.is_stat_move(x, i):
@@ -200,6 +207,13 @@ class FeatureTeacher:
             if self.move(x, i, OFF_UP) > 0 and my_off_min >= CAP_HI:
                 self.kill_off(s, i)
                 continue
+            # A self-boost of any kind stops being worth a turn once we have
+            # banked enough. Defensive boosts need this more than offensive
+            # ones, not less: they do not shorten the fight at all, so nothing
+            # downstream ever makes them stop.
+            if (self.move(x, i, OFF_UP) > 0 or self.move(x, i, OTHER_UP) > 0) \
+                    and banked_any >= self.MAX_BANKED:
+                self.dis(s, i, 3 + (banked_any - self.MAX_BANKED))
             if self.move(x, i, FOE_DOWN) > 0 and foe_low <= CAP_LO:
                 self.kill_off(s, i)
                 continue
@@ -213,9 +227,6 @@ class FeatureTeacher:
 
             # diminishing returns, and a hard stop once enough is banked. The
             # stage columns are the learnable stand-in for crystal's turn gate.
-            banked = int(round((my_off - NEUTRAL) / STEP))
-            if self.move(x, i, OFF_UP) > 0 and banked >= self.MAX_BANKED:
-                self.dis(s, i, 3 + (banked - self.MAX_BANKED))
             dropped = int(round((NEUTRAL - foe_low) / STEP))
             if self.move(x, i, FOE_DOWN) > 0 and dropped >= self.MAX_BANKED:
                 self.dis(s, i, 3 + (dropped - self.MAX_BANKED))
@@ -237,8 +248,12 @@ class FeatureTeacher:
         # Leer - which is on half the early roster - so the strongest attack
         # permanently outscored putting the foe to sleep, and sleep-window
         # setup went to zero. A drop is not a boost we are holding.
-        banked = max(int(round((max(x[MY_STAGES[0]], x[MY_STAGES[2]])
-                                - NEUTRAL) / STEP)), 0)
+        # Any banked stage counts, not just offensive ones. A Pokemon that has
+        # spent its turns raising Defence still has to win the fight, and
+        # keying this on Attack/Special alone meant a defensive booster never
+        # reached the point where the teacher told it to start attacking.
+        banked = sum(max(0, int(round((x[j] - NEUTRAL) / STEP)))
+                     for j in MY_STAGES)
         if banked < self.MAX_BANKED:
             return
         dmg = [self.move(x, i, D_CUR) if self.present(x, i) else 0.0
