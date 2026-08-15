@@ -34,6 +34,89 @@ def _build(spec):
         return FE.StageBrain()
     if kind == 'switch':
         return FE.SwitchBrain()
+    if kind in ('setup', 'setup_only', 'setup_nomask', 'maskonly'):
+        import ai_setup_teacher as SU
+        return SU.BRAINS[kind]()
+    if kind in ('feature', 'feature_nosetup'):
+        import ai_feature_teacher as FT
+        return FT.BRAINS[kind](**kw)
+    if kind in ('crystal', 'crystal_plus', 'crystal_plus_noturn',
+                'crystal_offensive'):
+        import ai_crystal_brain as CB
+        return CB.BRAINS[kind](**kw)
+    if kind == 'nnfixed_fguard':
+        # Exactly the ROM's AIPolicyGuardArm: liveness read off the Q6 feature
+        # columns, not off the battle state. This is deliberately *weaker* than
+        # `BT.dead_move` - a heal at full HP still reads live here, because
+        # column 5 is a flag for "this is a heal", not "this heal accomplishes
+        # something" - so benchmarking the state-based guard would overstate
+        # what shipping the assembly actually buys.
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_fixed import NNBrainFixed
+        import nn_features_lean as _NF
+
+        LIVE_COLS = (0, 5, 6, 7, 8, 9)
+
+        class FeatureGuarded(NNBrainFixed):
+            label = 'NN fixed-point + ROM feature guard'
+
+            def choose(self, side, other, rng):
+                acts = BT.legal_actions(side, False)
+                if len(acts) == 1:
+                    return acts[0]
+                x = _NF.extract(side, other)
+                # the ROM sees Q6 bytes, so a column below 1/128 is a zero there
+                def live(i):
+                    return any(round(x[i * 10 + c] * 64) > 0 for c in LIVE_COLS)
+                mask = [i for i in acts if isinstance(i, int) and live(i)]
+                pool = mask if mask else acts
+                out = self.scores(x)
+                best, bv = None, None
+                for a in pool:
+                    j = _NF.action_index(side, a)
+                    if j is not None and (bv is None or out[j] > bv):
+                        best, bv = a, out[j]
+                return best if best is not None else pool[0]
+
+        return FeatureGuarded(kw['model'])
+    if kind == 'nnfixed_guard':
+        # the trained policy behind the same dead-move mask the setup teacher
+        # uses. `nnbrain_guard` predates the lean extractor and approximates
+        # uselessness from the feature vector; this asks `BT.dead_move`, which
+        # is a fact about the state, so teacher and student are held to one
+        # definition and the comparison is not measuring two different guards.
+        sys.path.insert(0, kw.get('path_dir', os.path.dirname(os.path.abspath(__file__))))
+        from nnbrain_fixed import NNBrainFixed
+        import ai_setup_teacher as SU
+
+        # `moves_only` is the "switching removed at serve time" condition: the
+        # two switch logits are computed and discarded, which is exactly what
+        # AIPolicyChooseTrainerMove did before they were wired up.
+        moves_only = kw.get('moves_only', False)
+
+        class GuardedFixed(NNBrainFixed):
+            label = ('NN fixed-point + dead-move mask'
+                     + (', moves only' if moves_only else ''))
+
+            def choose(self, side, other, rng):
+                if moves_only:
+                    acts = BT.legal_actions(side, False)
+                    if len(acts) == 1:
+                        act = acts[0]
+                    else:
+                        import nn_features_lean as _NF
+                        out = self.scores(_NF.extract(side, other))
+                        best, bv = None, None
+                        for a in acts:
+                            i = _NF.action_index(side, a)
+                            if i is not None and (bv is None or out[i] > bv):
+                                best, bv = a, out[i]
+                        act = best if best is not None else acts[0]
+                else:
+                    act = NNBrainFixed.choose(self, side, other, rng)
+                return SU.SetupBrain.undead(SU.SetupBrain(), side, other, act)
+
+        return GuardedFixed(kw['model'])
     if kind == 'mcts':
         return MC.MCTSBrain(rollout_brain=FE.StatusBrain(), **kw)
     if kind == 'nnmcts':

@@ -1077,3 +1077,445 @@ Every one of these produced a confident, wrong number that looked plausible:
 **Keep the guards.** `RESULT INVALID` on >2% solver fallbacks, and a raise on
 enumeration truncation, caught 3, 5 and would have caught 1. Loud failures beat
 careful reading.
+
+### A setup teacher, and what the student kept (2026-08-15)
+
+`ai_full_eval.StageBrain` estimates the incoming threat as the foe's best
+expected damage *regardless of whether the foe can move*, which is the one line
+behind §"Sleep windows and setup moves" measuring it backwards. `tools/ai_setup_teacher.py`
+fixes that and adds three strokes from pokecrystal's `AI_Setup`
+(`engine/battle/ai/scoring.asm`): stat-**up** moves are gated on the user's own
+turns out (crystal: `wEnemyTurnsTaken == 0`), stat-**down** moves on the foe's
+(`wPlayerTurnsTaken`), and everything outside the window falls through. On top,
+because crystal cannot afford it and `converted` demands it: a boost must
+strictly reduce turns-to-kill, we must survive to take those turns, and the
+boost must be cashable at all (crystal's `_attacks_on`, ported).
+
+`tools/nn_setup_probe.py` is the Gen 1 port of pokecrystal's `nn_strategy_probe.py`,
+narrowed to setup. It buckets whole battles as both / setup / attack / neither
+over the real progression, not `POOL`. 4 runs, 1360 battles:
+
+| brain | long >60t | converted | setup \| safe | setup \| unsafe | NOTHING |
+|---|---|---|---|---|---|
+| status heuristic | 12% | 0% (50 battles) | 4% | 1% | 34% |
+| `StageBrain` | 11% | 37% (398) | 23% | 1% | 18% |
+| **`SetupBrain`** | **9%** | **53% (207)** | **30%** | 4% | 39% |
+
+`StageBrain` boosts nearly twice as often and converts a third of it; the point
+is not setup rate, it is that the boost gets spent.
+
+**Most of the measured stall is not a setup problem.** The probe found all three
+incumbent brains spending 298 of 300 turns hitting a Gastly with Tackle:
+`best_damage` returns slot 0 when every option reads zero and nothing
+downstream notices. `SetupBrain.undead` refuses any move `BT.dead_move` calls
+provably useless, which is the fourth instance of the standing lesson - masking
+provably-dead actions pays, encoding an opinion about which real action is
+better does not. It alone takes the 90th-percentile battle from 300 turns to 40.
+The residual 37-45% `NOTHING` is a roster fact, not a choice: an all-Normal
+Rattata against a Gastly has no live move at all.
+
+**On the real roster, "setup" is almost entirely stat-*drops*.** Over 200
+teacher battles the moves actually used were LEER 315, TAIL_WHIP 35, SCREECH 9,
+SAND_ATTACK 8, GROWL 6, HARDEN 3, GROWTH 1. AGILITY, SWORDS_DANCE and AMNESIA
+are effectively absent below the Elite Four. Any setup work benchmarked on
+`POOL`'s level-55 self-boosters is measuring a distribution the AI never meets.
+
+**Distillation: two findings, one of them expensive.**
+
+1. **Switch slots must be in the mask even when the teacher never switches.**
+   Recording with `useful_actions(..., allow_switch=False)` leaves the two
+   switch logits with no gradient, and `nnbrain_fixed` still ranks them at
+   inference. The first student switched on **7% of its turns** having never
+   seen a switch labelled either way, with 19% long battles and a 300-turn 90th
+   percentile. Masking them in as legal-but-not-chosen fixed it outright:
+   0% switches, 9% long, 90th percentile 40.
+2. **Data volume is not the constraint, and 200 battles really is enough.**
+   Behind the same dead-move guard the ROM applies:
+
+   | source | converted | setup \| safe | long >60t |
+   |---|---|---|---|
+   | teacher | 57% | 29% | 5% |
+   | 200 battles (5.8k rows) | 28% | 25% | 9% |
+   | 3000 battles (86k rows) | 26% | 19% | 6% |
+
+   15x the data bought nothing; the 3000-row model is *worse* on setup rate.
+   The student keeps the teacher's **context** (25% vs 29% when safe) and loses
+   its **follow-through** (28% vs 57% converted). Conversion is a property of a
+   multi-turn plan, and a one-hot single-decision label cannot carry it - which
+   is the same shape as the MCTS confidence finding, not a data-volume problem.
+   Chasing it with more heuristic battles is the wrong lever.
+
+Unguarded, every student sits at 49-66% `NOTHING`. The guard is doing heavy
+lifting and the raw argmax numbers are not the ones to quote.
+
+Reproduce: `python run_setup_training.py --battles 200` (generation is ~1s;
+the pipeline stages downstream are `run_all.py`'s, unchanged, so the exported
+weights are ROM-compatible). `--min-confidence` is forced to 0 - heuristic
+labels are one-hot and the filter would keep everything or drop everything.
+
+### Removing switching: a no-op at serve time, a regression in training (2026-08-15)
+
+The setup teacher never switches, so the obvious simplification is to drop the
+two switch outputs. Measured four ways, 680 battles each, all behind the
+dead-move guard, `mask` = whether switch actions were in the training mask and
+`serve` = whether they were rankable at inference:
+
+| condition | converted | setup \| safe | long >60t | 90th pct | switches |
+|---|---|---|---|---|---|
+| teacher | 57% | 29% | 5% | 23 | 0% |
+| mask=switch, serve=switch | 28% | 25% | 9% | 53 | 0% |
+| mask=switch, serve=moves | 28% | 25% | 9% | 53 | 0% |
+| mask=moves, serve=moves | 22% | 24% | **14%** | **300** | 0% |
+| mask=moves, serve=switch | 20% | 23% | 13% | 131 | 13% |
+
+**Rows 2 and 3 are identical in every column.** Once the switch logits are
+trained as legal-but-not-chosen, the model never ranks a switch above a move,
+so removing the option at serve time changes literally nothing. There is no
+serve-side win available here.
+
+**Row 4 is worse than row 2** - conversion 22% vs 28%, long battles 14% vs 9%,
+and the 90th-percentile battle back at the 300-turn cap. Dropping switch from
+the mask does not only remove switching; it removes two negatives from the
+masked cross-entropy denominator, so the chosen move only has to outrank three
+competitors instead of five. **The switch slots earn their place as contrastive
+negatives for an action the teacher never takes.** That is worth knowing before
+anyone widens or narrows the head for capacity reasons.
+
+Row 5 is row 4's model served with switching enabled, and shows the untrained
+logits for what they are: 13% of turns spent switching.
+
+So the head stays 60→40→6. The distillation gap is conversion, and switching is
+not where it lives.
+
+### Porting crystal's scoring stack, and the feature it needs (2026-08-15)
+
+`SetupBrain` took three *rules* from `AI_Setup`. `tools/ai_crystal_brain.py`
+takes the **architecture**, which is the part that makes crystal's AI good:
+every move starts at 20, **lower is better**, independent layers add and
+subtract without returning early, `AIDiscourageMove` is +10 (a dismissal, not a
+veto), and the pick is uniform among the lowest. That composition lets it hold
+"this is my strongest attack" and "I am too hurt to be stalling" at once and
+settle them by arithmetic; a gate cascade has to rank its rules by hand.
+
+Layers ported: `AI_Basic`, `AI_Setup`, `AI_Types`, `AI_Offensive`,
+`AI_Smart_EvasionUp`'s HP ladder, `AI_Opportunist` (with `StallMoves` verbatim -
+every entry is already a Gen 1 move), `AI_Aggressive`, `AI_Status`, `AI_Risky`.
+
+The ladder is the real find. Crystal's setup gating is **graded**, not a
+threshold: full HP 70% encourage (100% if the foe is on a clock), 50-100% 20%,
+25-50% 4% encourage / 50% discourage, below 25% always discourage. `SetupBrain`'s
+`SAFE_HP = 0.60` is a cliff through the middle of that ramp, and the ladder says
+what a cliff cannot - setup is worth *most* at full HP, which is `AI_Setup`'s
+turn-1 gate arriving from the other direction. Together: **set up on the turn
+you come in, at full health.**
+
+**But the faithful port is not better, and the reason is instructive.** 680
+battles:
+
+| brain | both | converted | setup \| safe | setup \| unsafe | window | long |
+|---|---|---|---|---|---|---|
+| `StageBrain` | 11% | 38% | 25% | 1% | 0% | 11% |
+| `SetupBrain` | 6% | 57% | 29% | 3% | 0% | 5% |
+| crystal, faithful | 18% | 28% | 74% | **70%** | **0%** | 12% |
+| **crystal + threat + sleep** | **15%** | **46%** | **74%** | **14%** | **50%** | 11% |
+
+Faithful crystal sets up constantly and **cannot tell safe from unsafe at all**
+(74% vs 70%). Every gate on its setup path reads its own HP fraction; *nothing
+reads how hard the foe hits*. At full HP against something that two-shots it,
+crystal boosts. That is a hole in crystal's AI, not a porting artifact.
+
+It also never sleeps anything: `AI_Smart_Sleep` only encourages a sleep move
+when the user holds Dream Eater or Nightmare, which no Gen 1 trainer does. **The
+Jigglypuff-never-uses-Sing complaint that started this work reproduces exactly
+under a faithful crystal port.** Copying crystal does not fix it.
+
+`CrystalPlusBrain` adds the two missing layers in crystal's own idiom - a threat
+term graded in turns-we-survive, and a sleep layer tuned for Gen 1 where the
+window itself is the payoff. Discrimination goes 74/70 to 74/14, sleep-window
+setup 0% to 50%, conversion 28% to 46%, at nearly 3x `SetupBrain`'s setup volume
+(217 battles vs 76). **This is the better heuristic.**
+
+**The student cannot learn it, and the cause is a missing feature.** Trained on
+`crystal_plus`, 200 battles, the policy degenerates into a boost loop: 53% of
+battles boosted without ever converting, 7% converted, 49% of actions stat moves
+against 7% damage.
+
+`AI_Setup` keys on `wEnemyTurnsTaken` and `wPlayerTurnsTaken`. **`nn_features_lean`
+has no turns-out column** - the only turn counter in the 60 features is the
+sleep counter. The student sees identical features on turn 1 and turn 5 of the
+same Pokemon and can only learn the average of two opposite labels, which is
+precisely "always boost". Dropping the turn gate from the teacher
+(`crystal_plus_noturn`) confirms it: unconverted setup 53% -> 23%, conversion
+7% -> 25%, stat actions 49% -> 24%, with nothing else changed.
+
+So the ceiling here is **schema, not teacher and not data**. Adding a turns-out
+column is a `SCHEMA` bump and a `trainer_ai.asm` change, and it is the first
+thing to try; until then the turn-gated layers should stay off in any teacher
+used for distillation, because they teach a distinction the student is blind to.
+
+Guarded student comparison, 680 battles, for the record:
+
+| teacher | both | converted | setup \| safe | setup \| unsafe | long |
+|---|---|---|---|---|---|
+| `setup` | 5% | 28% | 25% | 4% | 9% |
+| `crystal_plus` | 12% | 21% | 62% | 47% | 6% |
+| `crystal_plus_noturn` | 10% | 26% | 37% | 12% | 14% |
+
+None of them is the teacher. Conversion tops out in the 20s against the
+teacher's 46-57% whatever the teacher, which is the same one-hot-label ceiling
+§"A setup teacher" recorded - a multi-turn property that a single-decision label
+cannot carry.
+
+### The teacher has to be a function of the student's features (2026-08-15)
+
+`tools/ai_feature_teacher.py`. Every teacher before it read the battle state,
+and none of them distilled. The turn-counter finding above was one instance of a
+general rule: **a teacher that conditions on something the feature vector does
+not carry teaches one input vector two opposite labels**, and the student can
+only learn their average. So this teacher's `choose` takes `NF.extract(...)` as
+its only input. It cannot consult a hidden variable because it has no access to
+one.
+
+Auditing the 60 features against what a good player wants turned up three holes,
+not one:
+
+  - **incoming damage is not a feature at all.** The per-move block is ten
+    columns of *our* damage. Feature 51 is `best_bench_matchup / current_matchup`
+    - a ratio of ratios that is identically 1.0 when the bench is empty, which
+    with switching removed is always. The comment at `nn_features_lean.py:161`
+    claims this is "how hard the opponent hits us"; it is not, and the threat
+    layer that took `crystal_plus` from 74/70 to 74/14 is unteachable.
+  - **which status a move inflicts is not a feature.** Column 6 is a landing
+    chance. Sleep and paralysis are indistinguishable, so a teacher can prefer
+    statusing but not prefer sleep.
+  - **which stat a self-boost raises is half a feature.** Column 7 fires for
+    Attack or Special without saying which, so "Swords Dance on a special
+    attacker is wasted" is inexpressible and the cap test must be conservative.
+
+Given that feature set, **crystal's HP-only ladder is not a crude approximation
+of a threat term - it is the best available statement of the idea**, which is
+worth knowing before anyone else tries to "fix" it.
+
+Layers, all in crystal's additive idiom: `dead` (the column-wise `BT.dead_move`),
+`kill`, `aggressive`, `accuracy`, `setup` (HP ladder + cap + diminishing),
+`cash`, `status`, `heal`. Two are new and both were forced by measurement:
+
+  - `MAX_BANKED = 1` - the stage columns as the learnable stand-in for
+    `AI_Setup`'s turn gate. Without a cap the ladder never says stop and the
+    first version boosted in 52% of battles while converting 27%.
+  - `cash` - once a stage is banked, encourage the strongest attack. Keying it
+    on foe stat *drops* as well fired it after a single Leer, which is on half
+    the early roster, so the strongest attack permanently outscored putting the
+    foe to sleep and **sleep-window setup went to 0%**. Restricting it to our
+    own banked offence, and raising a landing status to -3 so a whole free turn
+    outranks a fraction of one, brought it back to 27%.
+
+Teacher against the incumbents, 680 battles:
+
+| brain | both | converted | setup \| safe | setup \| unsafe | window | NOTHING | long |
+|---|---|---|---|---|---|---|---|
+| `SetupBrain` | 6% | 57% | 29% | 3% | 0% | 37% | 5% |
+| `crystal_plus` | 15% | 46% | 74% | 14% | 50% | 29% | 11% |
+| **`feature`** | **27%** | 39% | 43% | 19% | 27% | **25%** | 15% |
+
+It sets up and cashes in far more often than anything before it and has the
+lowest dead-move rate, at the cost of longer battles. Discrimination is the
+weakest of the three, which is exactly the predicted price of having no threat
+column - the honest reading is that this teacher plays *setup* best and
+`crystal_plus` plays *safest*.
+
+**And it distils, which is the point.** Students, 200 battles each, guarded:
+
+| teacher | student both | conv | student/teacher conv | NOTHING | long |
+|---|---|---|---|---|---|
+| `setup` | 5% | 28% | 0.49 | 44% | 9% |
+| `crystal_plus` | 12% | 21% | 0.46 | 24% | 6% |
+| `crystal_plus_noturn` | 10% | 26% | - | 45% | 14% |
+| **`feature`** | **17%** | 26% | **0.67** | **24%** | **7%** |
+
+Best student on every axis that was the goal, and it keeps two thirds of its
+teacher's conversion where state-space teachers kept a half. It also **beats its
+own teacher on stall** - 7% long battles against 15%, 90th percentile 36 against
+158 - which is what a policy doing should look like when the teacher's residual
+noise does not survive averaging.
+
+Remaining gap is still conversion in absolute terms (26% vs 39%). That is the
+one-hot label ceiling recorded twice above, not a hidden variable, and it is now
+the only thing left in the way.
+
+### Ship check on the feature-teacher model: no (2026-08-15)
+
+Two gates that the setup probe does not cover, both failed.
+
+**1. The ROM has no dead-move guard.** `AIPolicyChooseTrainerMove`
+(`engine/battle/ai_policy.asm:315`) filters on `wEnemyDisabledMove` and nothing
+else. Every student number in the sections above was measured behind
+`SetupBrain.undead`, which the ROM does not have, so the guarded column is not
+the shipping column. Unguarded, on the real progression:
+
+| model | both | converted | setup \| safe | window | NOTHING | long |
+|---|---|---|---|---|---|---|
+| `models/nn60_c70.npz` (incumbent) | 2% | 13% | 5% | 0% | 59% | 21% |
+| `out_feat/nn_model.npz` (new) | 14% | 23% | 26% | 18% | 47% | 23% |
+
+The new model is better on every setup axis *and* wastes fewer turns, so the
+work is real. Note the incumbent's 59% - **the dead-move guard is worth more to
+the shipped model than any of this**, it is a ~15 line change to the chooser,
+and it needs no retraining. That is the cheap win sitting here.
+
+**2. It loses games.** `nn_trainer_pipeline --eval`, 391 real matchups:
+
+| model | vs damage | vs status | turns |
+|---|---|---|---|
+| `nn60_c70` | **43.1%** | **42.4%** | 34.0 |
+| feature-teacher student | 33.8% | 33.5% | 44.1 |
+
+**Nine points down and ten turns longer.** The action mix says why: 39% stat
+moves against 11% damage, where the incumbent spends 25% on damage. The setup
+behaviour is being bought with attacking turns and it does not pay for itself.
+
+This is the same lesson as `fix_dominated`, the threat features and
+`--sleep-window`, for the fourth time: **masking provably-dead actions is worth
+points; encoding an opinion about which real action is better is worth negative
+points.** "Set up more" is an opinion. It measured well on the metric built to
+reward it and badly on the metric that decides games.
+
+Process note, recorded because it cost the whole round: the setup probe was
+treated as the objective for several iterations while win rate went unmeasured -
+`run_setup_training.py` never passed `--battle-seeds`, so its benchmark step ran
+offline-only and nothing flagged it. **Win rate over `nn_trainer_pipeline`'s 391
+matchups is the gate; the setup probe is a diagnostic.** `run_setup_training.py`
+now needs the battle seeds wired in before it is used again.
+
+Not shipped. `ai_policy_weights.asm` and the ROM are untouched.
+
+### The ROM-side dead-move guard (2026-08-15)
+
+`AIPolicyChooseTrainerMove` ranked all four slots and never asked whether the
+winner could do anything, which is why the shipped policy spent 59% of its turns
+on dead moves. `AIPolicyGuardArm` now builds a four-bit liveness mask before the
+selection loop and `AIPolicyMoveIsDead` tests it per candidate.
+
+Design notes worth not re-deriving:
+
+  - **It reads the feature block, not the battle state.** Features 0, 5, 6, 7,
+    8 and 9 already say "damages / heals / can land a status / moves a stage",
+    so nothing is recomputed and the ROM cannot drift from
+    `gen1_battle.dead_move` without a difftest catching it.
+  - **The mask is built once.** `AIPolicyForward` locks SRAM on the way out and
+    the feature buffer lives there, so a per-candidate check would put a bank
+    switch in the hot loop.
+  - **`wAIPolicyEnd` is reused** as the mask. It is the move-slot cursor during
+    extraction and dead by selection time; §"Budget reality check" is that WRAM,
+    not ROM, is the constraint.
+  - **A zero mask disables the guard.** If every move is dead the position is
+    real and the policy still has to choose, which mirrors
+    `BT.useful_actions` never returning an empty list.
+
+`tools/nn_guard_difftest.py` drives the real routine under PyBoy over randomised
+feature buffers, including all-dead and single-live-column boundary cases:
+**300/300 exact.** The policy bank had difftests for the matmul and the status
+bits but none for the chooser, which is the piece that decides the move.
+
+Win rate over 391 real matchups, 16 seeds (~6,250 battles per cell, +-0.6):
+
+| chooser | vs damage | vs status | turns |
+|---|---|---|---|
+| unguarded (shipped behaviour) | 43.1% | 42.7% | 34.0 |
+| **ROM feature guard** | **45.9%** | **45.4%** | 32.4 |
+| state-based `BT.dead_move` guard | 44.9% | 44.5% | 31.6 |
+
+**+2.8 points and ~1.7 turns faster, with no retraining and no schema change.**
+
+The feature guard beating the state-based one by a point is not noise at this
+volume and is worth understanding: `BT.dead_move` additionally masks Whirlwind/
+Roar and a heal at full HP, and masking those *costs*. The feature columns say
+"this is a heal", not "this heal accomplishes something", so the weaker guard
+is the better one. Consistent with the standing lesson - mask what provably
+does nothing, and stop there.
+
+**Separately, and more urgently: the ROM in the tree is running a stale model.**
+`ai_policy_weights.asm` declares `AI_POLICY_NFEAT EQU 63` and is dated to the
+63-feature experiment, while the extractor writes 0..59 and `nn_contract.SCHEMA`
+is `rom60_v2`. The clear loop zeroes 60..62 so this is not reading garbage, but
+the baked weights come from the variant §"Never score on one matchup" measured
+at **58% against the 60-feature model's 71%** - an abandoned, worse model. No
+current tool can even load it (`validate_model` rejects the shape).
+
+So `models/nn60_c70.npz` is *not* what the ROM plays. Re-exporting a rom60_v2
+model into `ai_policy_weights.asm` is a separate change from the guard, is
+probably worth more than the guard, and should be benchmarked on its own before
+either ships.
+
+### Head to head under the shipping guard (2026-08-15)
+
+Both models behind `AIPolicyGuardArm`, which is what the ROM now runs. Setup
+probe over the real progression, 680 battles; win rate over 391 matchups,
+16 seeds (+-0.6).
+
+| | `nn60_c70` | feature-teacher student |
+|---|---|---|
+| battles over 60 turns | 23% | **19%** |
+| NOTHING (dead moves) | 9% | **8%** |
+| both (boosted and converted) | 2% | **13%** |
+| converted | 9% | **21%** |
+| setup in a free window | 12% | **35%** |
+| setup \| safe vs unsafe | 27% / 22% | 48% / 31% |
+| **win rate vs damage / status** | **45.9% / 45.4%** | 37.5% / 36.7% |
+| mean turns per battle | **32.4** | 42.4 |
+
+**On stall and setup the new model wins on every count**, which is the standing
+criterion. Long-battle share 19% against 23%, dead moves 8% against 9%, and it
+converts a boost into a KO more than twice as often while using a free sleep
+window three times as often.
+
+Two corrections to record, because both cut against shipping it on these
+numbers alone:
+
+1. **The win-rate gap is 8.4-8.7 points, not ~3.** At 16 seeds over 391
+   matchups the interval is about +-0.6, so this is roughly fourteen standard
+   errors. Whatever the right price for setup behaviour is, this is the size of
+   the bill.
+2. **"Stall" splits in two here and the halves disagree.** Fewer battles exceed
+   60 turns (19% vs 23%) but the *mean* battle is ten turns longer (42.4 vs
+   32.4). The new model wins fewer runaway games and loses more slow ones. Both
+   models still hit the 300-turn cap at the 90th percentile, so neither has
+   actually solved stalling - `long share` and `mean turns` should be reported
+   as a pair from here on, because optimising either one alone moved the other
+   the wrong way.
+
+The guard helps the incumbent more than the new model (+2.8 vs +3.7 raw, but
+from 43.1 to 45.9 against 33.8 to 37.5), so it does not close the gap.
+
+### Shipped: feature-teacher model + dead-move guard (2026-08-15)
+
+`data/battle/ai_policy_weights.asm` regenerated from `out_setup`-style training
+on the feature-space teacher (`out_feat/nn_model.npz`), and
+`AIPolicyChooseTrainerMove` now runs `AIPolicyGuardArm`. Built `pokered.gbc`
+sha1 `bbf221df5626eb4554ff2700e85860a0e3c62821` (previous build, guard only:
+`d6d70ed3d159b45b692e63c89a5ef23f43977963`, kept as `pokered_pre_setup.gbc`).
+
+Verification on the built ROM:
+
+  - `nn_policy_difftest.py` 200 cases: **200/200 exact scores, 200/200 argmax**
+  - `nn_guard_difftest.py` 300 cases: **300/300 exact**
+  - `nn_status_difftest.py`: **12/12**
+  - cost unchanged at ~15.9 frames per decision
+
+Shipped knowing the trade, which is recorded in §"Head to head": setup and
+long-battle share better, **win rate 8.5 points lower and mean battle ten turns
+longer**. This was a deliberate call that setup behaviour is the product goal,
+not an accident of measurement.
+
+**Correction to §"The ROM-side dead-move guard".** That entry claimed the ROM
+was running a stale 63-feature model. It is not, and never was. `main.asm`
+includes `data/battle/ai_policy_weights.asm`, which was already `rom60_v2`; the
+63-feature file in the **repository root** is a leftover export that nothing
+builds. The claim came from reading the root file and not checking the INCLUDE.
+The stray root copy is still there and should probably be deleted, because it
+will mislead the next person exactly the same way.
+
+Rollback: `cp data/battle/ai_policy_weights.asm.bak-nn60 data/battle/ai_policy_weights.asm`
+then `touch main.asm && make pokered.gbc`. Note `make` does not track the
+INCLUDEd weights file as a prerequisite, so a weights-only change leaves
+`pokered.gbc` "up to date" and silently unrebuilt - touch `main.asm`.

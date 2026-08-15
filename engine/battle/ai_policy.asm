@@ -309,11 +309,84 @@ AIPolicyForward:
 	call AIPolicyDisableSRAM
 	ret
 
+; Set bit n of wAIPolicyEnd for each move that can still accomplish something,
+; reading the feature block the trainer AI already built. Nothing is recomputed:
+; a move is live when it deals damage (feature 0), heals (5), can land a status
+; (6), or moves a stat stage (7, 8, 9) - which is `gen1_battle.dead_move` stated
+; in the columns rather than the state, and `tools/nn_policy_difftest.py` holds
+; the two together.
+;
+; The mask is built once, before the selection loop, because AIPolicyForward
+; locks SRAM again on the way out and the feature buffer lives there. Opening
+; SRAM per candidate would put a bank switch inside the hot loop for no gain.
+;
+; wAIPolicyEnd is the move-slot cursor during feature extraction and is dead by
+; the time selection runs, so it is reused here rather than spending another
+; WRAM byte - §"Budget reality check" is that WRAM, not ROM, is the constraint.
+; A mask of zero means every move is dead, and the guard turns itself off: the
+; position is real and the policy still has to choose something.
+AIPolicyGuardArm:
+	call AIPolicyEnableSRAM
+	xor a
+	ld [wAIPolicyEnd], a
+	ld hl, sSpriteBuffer0
+	ld b, 1                            ; bit for the current slot
+	ld c, NUM_MOVES
+.nextMove
+	ld a, [hl]                         ; 0: expected damage / foe current HP
+	and a
+	jr nz, .live
+	push hl
+	ld de, 5
+	add hl, de
+	ld a, [hli]                        ; 5: healing move
+	or [hl]                            ; 6: status landing chance
+	inc hl
+	or [hl]                            ; 7: self offensive boost
+	inc hl
+	or [hl]                            ; 8: other self boost
+	inc hl
+	or [hl]                            ; 9: target stat drop
+	pop hl
+	and a
+	jr z, .advance
+.live
+	ld a, [wAIPolicyEnd]
+	or b
+	ld [wAIPolicyEnd], a
+.advance
+	sla b
+	ld de, 10
+	add hl, de
+	dec c
+	jr nz, .nextMove
+	call AIPolicyDisableSRAM
+	ret
+
+; Z when move slot c is dead. Preserves hl, de and c for the selection loop.
+AIPolicyMoveIsDead:
+	push bc
+	ld a, 1
+	ld b, c
+	inc b
+.shift
+	dec b
+	jr z, .haveBit
+	add a
+	jr .shift
+.haveBit
+	ld b, a
+	ld a, [wAIPolicyEnd]
+	and b
+	pop bc
+	ret
+
 ; Run the policy over a feature vector prepared by the trainer AI and reduce its
 ; first four output slots to one legal move.  Carry set and A = slot on success;
 ; carry clear asks the original trainer selector to take over.
 AIPolicyChooseTrainerMove:
 	call AIPolicyForward
+	call AIPolicyGuardArm              ; wAIPolicyEnd = 1 when the guard applies
 	ld a, $ff
 	ld [wAIPolicyUnit], a              ; best slot, $ff means none yet
 	ld de, wEnemyMonMoves
@@ -332,6 +405,19 @@ AIPolicyChooseTrainerMove:
 	cp c
 	jr z, .discardCandidate
 .notDisabled
+	; Refuse a move that provably cannot do anything. The policy ranks all four
+	; slots and nothing downstream ever asked whether the winner was capable of
+	; an effect, so the shipped model spent 59% of its turns on dead moves -
+	; Tackle into a Gastly, 298 times in one measured 300-turn battle. This is a
+	; fact about the state, not an opinion about which real move is better: the
+	; distinction §"the sleep window" draws between the mask that is worth
+	; points and the preference that is worth negative points.
+	ld a, [wAIPolicyEnd]
+	and a
+	jr z, .notDead                     ; every move is dead; rank them normally
+	call AIPolicyMoveIsDead
+	jr z, .discardCandidate
+.notDead
 	ld a, [wAIPolicyUnit]
 	cp $ff
 	jr z, .takeCandidate
